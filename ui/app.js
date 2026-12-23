@@ -167,7 +167,7 @@
     if (titleEl) titleEl.textContent = name === "chat" ? (assistantName + " Chat") : (VIEW_TITLES[name] || assistantName);
     if (name === "fleet") loadFleet();
     if (name === "connect") { loadConnectApps(); }
-    if (name === "models") { loadLlmStatus(); loadIntegrations(); loadPersonality(); loadAssistantIdentity(); loadMicrophones(); loadDetectedBackends("settings-detect-chips"); loadAutostart(); }
+    if (name === "models") { loadLlmStatus(); loadIntegrations(); loadPersonality(); loadAssistantIdentity(); loadMicrophones(); loadDetectedBackends("settings-detect-chips"); loadAutostart(); loadPetMonitorSetting(); }
     if (name === "agent") { loadAgentHub(); }
     if (name === "subagents") { loadSubagents(); }
   }
@@ -1331,6 +1331,27 @@
     if (!box) return;
     try { box.checked = !!(await invoke("get_autostart")); } catch (_) {}
   }
+
+  async function loadPetMonitorSetting() {
+    const box = $("pet-all-monitors-toggle");
+    if (!box) return;
+    try { box.checked = !!(await invoke("get_pet_allow_all_monitors")); } catch (_) {}
+  }
+
+  if ($("pet-all-monitors-toggle")) {
+    $("pet-all-monitors-toggle").addEventListener("change", async () => {
+      const box = $("pet-all-monitors-toggle");
+      try {
+        const on = await invoke("set_pet_allow_all_monitors", { enabled: box.checked });
+        box.checked = !!on;
+        showToast(on ? "Companion can move across all monitors" : "Companion locked to the primary monitor");
+      } catch (e) {
+        showToast("Companion monitor setting error: " + e);
+        loadPetMonitorSetting();
+      }
+    });
+  }
+  loadPetMonitorSetting();
 
   if ($("btn-setup-test")) {
     $("btn-setup-test").addEventListener("click", () => runConnectionTest("setup-status"));

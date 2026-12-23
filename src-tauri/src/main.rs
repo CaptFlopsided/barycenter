@@ -928,6 +928,20 @@ fn toggle_pet_stay(state: State<AppState>) -> bool {
 }
 
 #[tauri::command]
+fn get_pet_allow_all_monitors(state: State<AppState>) -> bool {
+    state.pet.allow_all_monitors.load(Ordering::SeqCst)
+}
+
+/// Settings toggle "Allow companion on all monitors". Persisted to
+/// pet_settings.json and applied to the live companion immediately.
+#[tauri::command]
+fn set_pet_allow_all_monitors(app: AppHandle, state: State<AppState>, enabled: bool) -> Result<bool, String> {
+    pet::save_pet_settings(&data_dir(), &pet::PetSettings { pet_allow_all_monitors: enabled })?;
+    pet::apply_allow_all_monitors(&app, &state.pet, enabled);
+    Ok(enabled)
+}
+
+#[tauri::command]
 fn toggle_pet_mute(state: State<AppState>) -> bool {
     let prev = state.pet.muted.load(Ordering::SeqCst);
     let next = !prev;
@@ -957,13 +971,18 @@ fn main() {
     let llm = LlmRouter::new(dir.clone());
     let memory = memory::MemoryStore::new(dir.clone());
     let scheduler = scheduler::SchedulerStore::new(dir);
+    let pet_state = PetState::default();
+    pet_state.allow_all_monitors.store(
+        pet::load_pet_settings(&data_dir()).pet_allow_all_monitors,
+        Ordering::SeqCst,
+    );
     let app_state = AppState {
         conversation: Mutex::new(ConversationStore::default()),
         llm,
         memory,
         scheduler,
         approvals: agent::ApprovalManager::default(),
-        pet: PetState::default(),
+        pet: pet_state,
     };
 
     tauri::Builder::default()
@@ -1090,6 +1109,8 @@ fn main() {
             get_pet_bounds,
             set_pet_position,
             toggle_pet_stay,
+            get_pet_allow_all_monitors,
+            set_pet_allow_all_monitors,
             toggle_pet_mute,
             quit_app,
         ])

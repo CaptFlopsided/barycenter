@@ -117,6 +117,11 @@
         if (syncPos || posX < minX || posX > maxX) {
           posX = Math.max(minX, Math.min(maxX, b.cur_x || (maxX - 80)));
         }
+        // After the user carried him to another monitor, follow the real window
+        // position so the next stroll does not snap him back.
+        if (typeof b.cur_x === "number" && Math.abs(b.cur_x - posX) > 3 && animState !== State.WALK && animState !== State.WHEEL && animState !== State.MOONWALK) {
+          posX = Math.max(minX, Math.min(maxX, b.cur_x));
+        }
         mStay.textContent = "Stay on Monitor: " + (b.stay_on_monitor ? "On" : "Off");
         mMute.textContent = "Mute Voice: " + (b.muted ? "On" : "Off");
       }
@@ -648,6 +653,11 @@
   }
 
   window.addEventListener("mouseup", () => {
+    if (pointerDown && dragged) {
+      // Let the native drag settle, then adopt the monitor he was dropped on.
+      setTimeout(() => refreshBounds(false), 150);
+      setTimeout(() => refreshBounds(false), 600);
+    }
     if (pointerDown && !dragged) {
       if (clickTimer) clearTimeout(clickTimer);
       clickTimer = setTimeout(() => {

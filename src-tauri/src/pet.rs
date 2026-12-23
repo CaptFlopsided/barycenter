@@ -8,6 +8,8 @@ use tauri::{AppHandle, Manager};
 
 pub struct PetState {
     pub stay_on_monitor: AtomicBool,
+    /// Settings toggle "Allow companion on all monitors" (default on).
+    pub allow_all_monitors: AtomicBool,
     pub muted: AtomicBool,
     pub visible: AtomicBool,
     #[cfg(windows)]
@@ -18,6 +20,7 @@ impl Default for PetState {
     fn default() -> Self {
         Self {
             stay_on_monitor: AtomicBool::new(false),
+            allow_all_monitors: AtomicBool::new(true),
             muted: AtomicBool::new(false),
             visible: AtomicBool::new(false),
             #[cfg(windows)]
@@ -34,10 +37,11 @@ pub struct PetBounds {
     pub cur_x: i32,
     pub stay_on_monitor: bool,
     pub muted: bool,
+    pub allow_all_monitors: bool,
 }
 
 pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> {
-    let (target_x, target_y, mon_min_x, mon_max_x) = if let Some(main_win) = app.get_webview_window("main") {
+    let (mut target_x, mut target_y, mut mon_min_x, mut mon_max_x) = if let Some(main_win) = app.get_webview_window("main") {
         let is_min = main_win.is_minimized().unwrap_or(false);
         let mon_opt = if is_min {
             main_win.primary_monitor().ok().flatten()
@@ -61,6 +65,17 @@ pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> 
     } else {
         (2284, 1232, 12, 2364)
     };
+    let allow_all = state.allow_all_monitors.load(Ordering::SeqCst);
+    if !allow_all {
+        // Locked to the primary monitor: always appear there.
+        if let Some((_, Some(primary))) = Some(tauri_monitors(app)) {
+            let (min_x, max_x) = primary.x_range();
+            mon_min_x = min_x;
+            mon_max_x = max_x;
+            target_x = (max_x - 80).clamp(min_x, max_x);
+            target_y = primary.floor_y();
+        }
+    }
     // Route through the shared capped logger so barycenter-ui.log stays size-bounded.
     crate::log_ui_diag(&format!(
         "PET_SHOW x={} y={} min_x={} max_x={}",
@@ -77,11 +92,12 @@ pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> 
                 target_y,
                 mon_min_x,
                 mon_max_x,
+                allow_all,
             );
             *guard = Some(handle);
         }
         if let Some(ref h) = *guard {
-            h.show_at(target_x, target_y, mon_min_x, mon_max_x);
+            h.show_at(target_x, target_y, mon_min_x, mon_max_x, allow_all);
         }
     }
     #[cfg(not(windows))]
@@ -90,6 +106,7 @@ pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> 
         let _ = win.set_always_on_top(true);
         let _ = win.set_position(tauri::PhysicalPosition::new(target_x, target_y));
         win.show().map_err(|e| e.to_string())?;
+        enforce_overlay_monitor_mode(app, state);
         let _ = (mon_min_x, mon_max_x);
     }
     state.visible.store(true, Ordering::SeqCst);
@@ -132,9 +149,17 @@ pub fn get_pet_bounds(app: &AppHandle, state: &PetState) -> PetBounds {
         cur_x: 2284,
         stay_on_monitor: state.stay_on_monitor.load(Ordering::SeqCst),
         muted: state.muted.load(Ordering::SeqCst),
+        allow_all_monitors: state.allow_all_monitors.load(Ordering::SeqCst),
     };
+    #[cfg(not(windows))]
+    enforce_overlay_monitor_mode(app, state);
     if let Some(win) = app.get_webview_window("pet").or_else(|| app.get_webview_window("main")) {
-        if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+        let mon = if bounds.allow_all_monitors {
+            win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten())
+        } else {
+            win.primary_monitor().ok().flatten().or_else(|| win.current_monitor().ok().flatten())
+        };
+        if let Some(mon) = mon {
             let wa = mon.work_area();
             bounds.min_x = wa.position.x + 12;
             bounds.max_x = (wa.position.x + (wa.size.width as i32) - 184 - 12).max(bounds.min_x);
@@ -194,7 +219,7 @@ pub enum AnimState {
 /// Extra per-frame inputs for trick rendering (kept separate so the core
 /// renderer signature stays small).
 #[cfg(windows)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FrameFx {
     /// Seconds elapsed inside the current state.
     pub anim_t: f64,
@@ -1134,6 +1159,69 @@ mod win_pet {
         fn TrackMouseEvent(tme: *mut TRACKMOUSEEVENT) -> i32;
     }
     /// Tricks the director can pick (pinwheel handled separately because it travels).
+    // ---- Win32 monitor enumeration -------------------------------------
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RECT { left: i32, top: i32, right: i32, bottom: i32 }
+
+    #[repr(C)]
+    struct MONITORINFO { cb_size: u32, rc_monitor: RECT, rc_work: RECT, dw_flags: u32 }
+
+    type MONITORENUMPROC = unsafe extern "system" fn(isize, isize, *mut RECT, isize) -> i32;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplayMonitors(hdc: isize, clip: *const RECT, cb: MONITORENUMPROC, data: isize) -> i32;
+        fn GetMonitorInfoW(hmon: isize, info: *mut MONITORINFO) -> i32;
+        fn MonitorFromPoint(pt: POINT, flags: u32) -> isize;
+        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, win_ini: u32) -> i32;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    const SPI_GETWORKAREA: u32 = 0x0030;
+
+    fn area_from_rect(r: RECT) -> super::MonitorArea {
+        super::MonitorArea::new(r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1))
+    }
+
+    unsafe extern "system" fn enum_monitor_cb(hmon: isize, _hdc: isize, _rc: *mut RECT, data: isize) -> i32 {
+        let list = &mut *(data as *mut Vec<super::MonitorArea>);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cb_size = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            list.push(area_from_rect(info.rc_work));
+        }
+        1
+    }
+
+    /// Work areas of every connected monitor (physical pixels; may be negative).
+    fn all_monitor_areas() -> Vec<super::MonitorArea> {
+        let mut list: Vec<super::MonitorArea> = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(0, std::ptr::null(), enum_monitor_cb, &mut list as *mut _ as isize);
+        }
+        list
+    }
+
+    /// Primary monitor work area (`SPI_GETWORKAREA`, falling back to enumeration).
+    fn primary_monitor_area() -> super::MonitorArea {
+        unsafe {
+            let mut rc = RECT::default();
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut c_void, 0) != 0 && rc.right > rc.left {
+                return area_from_rect(rc);
+            }
+            let pt = POINT { x: 0, y: 0 };
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cb_size = std::mem::size_of::<MONITORINFO>() as u32;
+            if hmon != 0 && GetMonitorInfoW(hmon, &mut info) != 0 {
+                let _ = MONITORINFOF_PRIMARY;
+                return area_from_rect(info.rc_work);
+            }
+        }
+        all_monitor_areas().first().copied().unwrap_or_else(|| super::MonitorArea::new(0, 0, 1920, 1080))
+    }
+
     const TRICKS: [AnimState; 6] = [
         AnimState::Moonwalk,
         AnimState::Levitate,
@@ -1184,6 +1272,11 @@ mod win_pet {
         mouse_inside: bool,
         listening: bool,
         pressed: bool,
+        // multi-monitor
+        allow_all_monitors: bool,
+        monitors: Vec<super::MonitorArea>,
+        primary: super::MonitorArea,
+        monitors_checked: f64,
     }
 
     impl Shared {
@@ -1219,6 +1312,89 @@ mod win_pet {
                 mouse_inside: false,
                 listening: false,
                 pressed: false,
+                allow_all_monitors: true,
+                monitors: Vec::new(),
+                primary: super::MonitorArea::new(min_x as i32 - 12, 0, (max_x - min_x) as i32 + 184 + 24, y as i32 + 160),
+                monitors_checked: 99.0,
+            }
+        }
+
+        /// Refresh the cached monitor layout (cheap; re-enumerated every ~2 s).
+        fn refresh_monitors(&mut self, force: bool) {
+            if force || self.monitors_checked >= 2.0 {
+                self.monitors_checked = 0.0;
+                let mons = all_monitor_areas();
+                if !mons.is_empty() {
+                    self.monitors = mons;
+                }
+                self.primary = primary_monitor_area();
+            }
+        }
+
+        fn area_for(&self, x: f64, y: f64) -> super::MonitorArea {
+            super::patrol_monitor(&self.monitors, self.primary, x.round() as i32, y.round() as i32, WIN_SIZE, self.allow_all_monitors)
+        }
+
+        /// Adopt the patrol bounds (and floor) of `area`.
+        fn adopt_area(&mut self, area: super::MonitorArea) {
+            let (min_x, max_x) = area.x_range();
+            self.min_x = min_x as f64;
+            self.max_x = max_x as f64;
+            self.floor_y = area.floor_y() as f64;
+        }
+
+        /// Switch monitor mode live (Settings toggle), moving him if needed.
+        fn set_allow_all_monitors(&mut self, allow: bool) {
+            self.allow_all_monitors = allow;
+            self.refresh_monitors(true);
+            if self.dragging {
+                return;
+            }
+            let cx = (self.x + WIN_SIZE as f64 * 0.5).round() as i32;
+            let cy = (self.y + WIN_SIZE as f64 * 0.5).round() as i32;
+            let here = super::monitor_at(&self.monitors, cx, cy).unwrap_or(self.primary);
+            let on_primary = self.primary.contains(cx, cy) || here == self.primary;
+            let area = if allow { here } else { self.primary };
+            self.adopt_area(area);
+            if !allow && !on_primary {
+                let (nx, ny) = super::clamp_into(area, self.x.round() as i32, self.y.round() as i32, area.floor_y(), false);
+                self.x = nx as f64;
+                self.y = ny as f64;
+            }
+            self.clamp_x();
+            if self.y > self.floor_y {
+                self.y = self.floor_y;
+            }
+        }
+
+        /// Monitors were unplugged / rearranged or the mode locks him to primary.
+        fn reconcile_monitor(&mut self) {
+            if self.dragging || self.monitors.is_empty() {
+                return;
+            }
+            let area = self.area_for(self.x, self.y);
+            let (min_x, max_x) = area.x_range();
+            if !self.allow_all_monitors {
+                let cx = (self.x + WIN_SIZE as f64 * 0.5).round() as i32;
+                let cy = (self.y + WIN_SIZE as f64 * 0.5).round() as i32;
+                if !area.contains(cx, cy) {
+                    self.adopt_area(area);
+                    let (nx, _) = super::clamp_into(area, self.x.round() as i32, 0, area.floor_y(), false);
+                    self.x = nx as f64;
+                    self.y = self.floor_y;
+                    self.vy = 0.0;
+                    return;
+                }
+            }
+            if (self.min_x - min_x as f64).abs() > 0.5 || (self.max_x - max_x as f64).abs() > 0.5
+                || (self.floor_y - area.floor_y() as f64).abs() > 0.5
+            {
+                let was_on_floor = (self.y - self.floor_y).abs() < 1.0;
+                self.adopt_area(area);
+                if was_on_floor || self.y > self.floor_y {
+                    self.y = self.floor_y;
+                    self.vy = 0.0;
+                }
             }
         }
 
@@ -1412,6 +1588,30 @@ mod win_pet {
         /// Called after the modal drag loop returns with the final window position.
         fn on_drag_end(&mut self, wx: f64, wy: f64) {
             self.dragging = false;
+            self.refresh_monitors(true);
+            if !self.monitors.is_empty() {
+                // Land on whichever monitor he was dropped on (or the primary
+                // monitor when "Allow companion on all monitors" is off).
+                let area = self.area_for(wx, wy);
+                let was_elsewhere = {
+                    let cx = (wx + WIN_SIZE as f64 * 0.5).round() as i32;
+                    let cy = (wy + WIN_SIZE as f64 * 0.5).round() as i32;
+                    !area.contains(cx, cy)
+                };
+                self.adopt_area(area);
+                if !self.allow_all_monitors && was_elsewhere {
+                    let (nx, _) = super::clamp_into(area, wx.round() as i32, 0, area.floor_y(), false);
+                    self.x = nx as f64;
+                    self.y = self.floor_y;
+                    self.vy = 0.0;
+                    self.state = AnimState::Drop;
+                    self.anim_t = 0.0;
+                    self.target_x = None;
+                    self.drop_caption = false;
+                    self.say("HOME BASE", 1.6);
+                    return;
+                }
+            }
             self.x = wx;
             self.clamp_x();
             // keep him within a sane band above the floor (never lost off-screen)
@@ -1447,9 +1647,11 @@ mod win_pet {
     }
 
     impl PetHandle {
-        pub fn show_at(&self, x: i32, y: i32, min_x: i32, max_x: i32) {
+        pub fn show_at(&self, x: i32, y: i32, min_x: i32, max_x: i32, allow_all: bool) {
             {
                 let mut s = self.shared.lock().unwrap();
+                s.allow_all_monitors = allow_all;
+                s.refresh_monitors(true);
                 s.x = x as f64;
                 s.y = y as f64;
                 s.floor_y = y as f64;
@@ -1469,6 +1671,11 @@ mod win_pet {
             }
         }
 
+        pub fn set_allow_all_monitors(&self, allow: bool) {
+            let mut s = self.shared.lock().unwrap();
+            s.set_allow_all_monitors(allow);
+        }
+
         pub fn hide(&self) {
             {
                 let mut s = self.shared.lock().unwrap();
@@ -1481,9 +1688,10 @@ mod win_pet {
         }
     }
 
-    pub fn spawn_native_pet(app: AppHandle, x: i32, y: i32, min_x: i32, max_x: i32) -> PetHandle {
-        let hwnd_arc = Arc::new(AtomicIsize::new(0));
+    pub fn spawn_native_pet(app: AppHandle, x: i32, y: i32, min_x: i32, max_x: i32, allow_all: bool) -> PetHandle {
         let shared = Arc::new(Mutex::new(Shared::new(x as f64, y as f64, min_x as f64, max_x as f64)));
+        shared.lock().unwrap().allow_all_monitors = allow_all;
+        let hwnd_arc = Arc::new(AtomicIsize::new(0));
 
         let hwnd_clone = hwnd_arc.clone();
         let shared_clone = shared.clone();
@@ -1628,7 +1836,17 @@ mod win_pet {
             }
         }
         s.landing_squash = (s.landing_squash - dt * 3.5).max(0.0);
-        s.clamp_x();
+        s.monitors_checked += dt;
+        if s.dragging {
+            // Follow the mouse freely; only keep him inside the allowed desktop.
+            if !s.monitors.is_empty() {
+                let (nx, ny) = super::clamp_drag(&s.monitors, s.primary, s.x.round() as i32, (s.y - HEADROOM as f64).round() as i32, s.allow_all_monitors);
+                s.x = nx as f64;
+                s.y = ny as f64 + HEADROOM as f64;
+            }
+        } else {
+            s.clamp_x();
+        }
 
         if s.state == AnimState::Held || s.dragging {
             // Follow the mouse while carried; no physics.
@@ -1876,11 +2094,13 @@ mod win_pet {
                         if hf_on != s.listening {
                             s.listening = hf_on;
                         }
+                        s.refresh_monitors(false);
+                        s.reconcile_monitor();
                         if s.dragging {
                             let mut rc = [0i32; 4];
                             if GetWindowRect(hwnd, &mut rc) != 0 {
                                 s.x = rc[0] as f64;
-                                s.y = (rc[1] as f64 + HEADROOM as f64).min(s.floor_y);
+                                s.y = rc[1] as f64 + HEADROOM as f64;
                             }
                         }
                         let mut pt = POINT { x: 0, y: 0 };
@@ -2253,5 +2473,389 @@ mod win_pet {
             }
         }
 
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-monitor geometry (shared by the Windows native companion and the
+// macOS / Linux overlay companion window). Pure functions so the behaviour can
+// be unit-tested on every platform.
+// ---------------------------------------------------------------------------
+
+/// Companion window width in physical pixels.
+pub const PET_W: i32 = 184;
+/// Overlay companion window height (macOS / Linux) in physical pixels.
+#[cfg_attr(windows, allow(dead_code))]
+pub const PET_OVERLAY_H: i32 = 210;
+/// Horizontal inset kept between the companion and a monitor edge.
+pub const PET_EDGE: i32 = 12;
+/// Distance from the work-area bottom to the companion's floor line (native pet).
+pub const PET_FLOOR_OFFSET: i32 = 160;
+
+/// A monitor work area (taskbar / menu bar / dock excluded) in physical pixels.
+/// `x` / `y` may be negative for monitors placed left of or above the primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorArea {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl MonitorArea {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+    pub fn right(&self) -> i32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> i32 {
+        self.y + self.h
+    }
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+    /// Squared distance from a point to this rectangle (0 when inside).
+    fn dist2(&self, px: i32, py: i32) -> i64 {
+        let dx = if px < self.x {
+            (self.x - px) as i64
+        } else if px >= self.right() {
+            (px - self.right() + 1) as i64
+        } else {
+            0
+        };
+        let dy = if py < self.y {
+            (self.y - py) as i64
+        } else if py >= self.bottom() {
+            (py - self.bottom() + 1) as i64
+        } else {
+            0
+        };
+        dx * dx + dy * dy
+    }
+    /// Smallest and largest companion `x` (left edge) that keep it on this monitor.
+    pub fn x_range(&self) -> (i32, i32) {
+        let min_x = self.x + PET_EDGE;
+        let max_x = (self.right() - PET_W - PET_EDGE).max(min_x);
+        (min_x, max_x)
+    }
+    /// Floor line for the native Windows companion on this monitor.
+    pub fn floor_y(&self) -> i32 {
+        self.bottom() - PET_FLOOR_OFFSET
+    }
+}
+
+/// Bounding box of every monitor (the virtual desktop).
+pub fn virtual_bounds(monitors: &[MonitorArea]) -> Option<MonitorArea> {
+    let first = *monitors.first()?;
+    let (mut l, mut t, mut r, mut b) = (first.x, first.y, first.right(), first.bottom());
+    for m in &monitors[1..] {
+        l = l.min(m.x);
+        t = t.min(m.y);
+        r = r.max(m.right());
+        b = b.max(m.bottom());
+    }
+    Some(MonitorArea::new(l, t, r - l, b - t))
+}
+
+/// Monitor whose work area contains the point, else the nearest monitor.
+pub fn monitor_at(monitors: &[MonitorArea], px: i32, py: i32) -> Option<MonitorArea> {
+    if let Some(m) = monitors.iter().find(|m| m.contains(px, py)) {
+        return Some(*m);
+    }
+    monitors.iter().copied().min_by_key(|m| m.dist2(px, py))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// The monitor the companion should live and patrol on.
+///
+/// * `allow_all == true`: the monitor under the companion's centre (nearest if it
+///   sits in a gap), so it lands and patrols wherever it was dropped.
+/// * `allow_all == false`: always the primary monitor.
+pub fn patrol_monitor(
+    monitors: &[MonitorArea],
+    primary: MonitorArea,
+    pet_x: i32,
+    pet_y: i32,
+    pet_h: i32,
+    allow_all: bool,
+) -> MonitorArea {
+    if !allow_all {
+        return primary;
+    }
+    monitor_at(monitors, pet_x + PET_W / 2, pet_y + pet_h / 2).unwrap_or(primary)
+}
+
+/// Clamp a companion position into `area`. `floor_y` is the lowest allowed `y`.
+/// When `keep_y` is false the companion is placed on the floor line.
+pub fn clamp_into(area: MonitorArea, x: i32, y: i32, floor_y: i32, keep_y: bool) -> (i32, i32) {
+    let (min_x, max_x) = area.x_range();
+    let nx = x.clamp(min_x, max_x);
+    let ny = if keep_y { y.clamp(area.y.min(floor_y), floor_y) } else { floor_y };
+    (nx, ny)
+}
+
+/// While carried, keep the companion inside the virtual desktop (all monitors)
+/// or inside the primary monitor when multi-monitor movement is off.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn clamp_drag(monitors: &[MonitorArea], primary: MonitorArea, x: i32, y: i32, allow_all: bool) -> (i32, i32) {
+    let area = if allow_all {
+        virtual_bounds(monitors).unwrap_or(primary)
+    } else {
+        primary
+    };
+    let min_x = area.x;
+    let max_x = (area.right() - PET_W).max(min_x);
+    let min_y = area.y;
+    let max_y = area.bottom().max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+/// Decide where the overlay companion window (macOS / Linux) should be after a
+/// drag or a settings change. Returns `Some((x, y))` when it must be moved.
+///
+/// * all monitors allowed: only rescue it if it is outside every monitor.
+/// * locked to primary: move it back onto the primary monitor if it left.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn overlay_correction(
+    monitors: &[MonitorArea],
+    primary: MonitorArea,
+    x: i32,
+    y: i32,
+    allow_all: bool,
+) -> Option<(i32, i32)> {
+    let cx = x + PET_W / 2;
+    let cy = y + PET_OVERLAY_H / 2;
+    if allow_all {
+        let inside = monitors.iter().any(|m| m.contains(cx, cy));
+        if inside || monitors.is_empty() {
+            return None;
+        }
+        let target = monitor_at(monitors, cx, cy).unwrap_or(primary);
+        return Some(clamp_into(target, x, y, target.floor_y(), true));
+    }
+    if primary.contains(cx, cy) {
+        // Fully on the primary monitor horizontally too?
+        let (min_x, max_x) = primary.x_range();
+        if x >= min_x && x <= max_x && y >= primary.y && y <= primary.floor_y() {
+            return None;
+        }
+        return Some(clamp_into(primary, x, y, primary.floor_y(), true));
+    }
+    Some(clamp_into(primary, x, y, primary.floor_y(), false))
+}
+
+// ---------------------------------------------------------------------------
+// Persisted companion settings (pet_settings.json in the Barycenter data dir).
+// ---------------------------------------------------------------------------
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PetSettings {
+    /// Let the floating companion be dragged onto, and patrol, every monitor.
+    /// Off locks it to the primary monitor.
+    #[serde(default = "default_true")]
+    pub pet_allow_all_monitors: bool,
+}
+
+impl Default for PetSettings {
+    fn default() -> Self {
+        Self { pet_allow_all_monitors: true }
+    }
+}
+
+fn settings_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("pet_settings.json")
+}
+
+pub fn parse_pet_settings(json: &str) -> PetSettings {
+    serde_json::from_str::<PetSettings>(json).unwrap_or_default()
+}
+
+pub fn load_pet_settings(data_dir: &std::path::Path) -> PetSettings {
+    std::fs::read_to_string(settings_path(data_dir))
+        .map(|s| parse_pet_settings(&s))
+        .unwrap_or_default()
+}
+
+pub fn save_pet_settings(data_dir: &std::path::Path, settings: &PetSettings) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    std::fs::write(settings_path(data_dir), json).map_err(|e| e.to_string())
+}
+
+/// Collect monitor work areas through Tauri (physical pixels).
+pub fn tauri_monitors(app: &AppHandle) -> (Vec<MonitorArea>, Option<MonitorArea>) {
+    let to_area = |m: &tauri::Monitor| {
+        let wa = m.work_area();
+        MonitorArea::new(wa.position.x, wa.position.y, wa.size.width as i32, wa.size.height as i32)
+    };
+    let all = app.available_monitors().map(|v| v.iter().map(to_area).collect::<Vec<_>>()).unwrap_or_default();
+    let primary = app.primary_monitor().ok().flatten().map(|m| to_area(&m)).or_else(|| all.first().copied());
+    (all, primary)
+}
+
+/// Apply the current monitor mode to the overlay companion window (macOS / Linux).
+#[cfg(not(windows))]
+pub fn enforce_overlay_monitor_mode(app: &AppHandle, state: &PetState) {
+    let Some(win) = app.get_webview_window("pet") else { return };
+    if !win.is_visible().unwrap_or(false) {
+        return;
+    }
+    let Ok(pos) = win.outer_position() else { return };
+    let (all, primary) = tauri_monitors(app);
+    let Some(primary) = primary else { return };
+    let allow = state.allow_all_monitors.load(Ordering::SeqCst);
+    if let Some((nx, ny)) = overlay_correction(&all, primary, pos.x, pos.y, allow) {
+        if nx != pos.x || ny != pos.y {
+            let _ = win.set_position(tauri::PhysicalPosition::new(nx, ny));
+        }
+    }
+}
+
+/// Apply a new "allow all monitors" value to the live companion immediately.
+pub fn apply_allow_all_monitors(app: &AppHandle, state: &PetState, allow: bool) {
+    state.allow_all_monitors.store(allow, Ordering::SeqCst);
+    #[cfg(windows)]
+    {
+        let _ = app;
+        if let Some(ref h) = *state.native.lock().unwrap_or_else(|e| e.into_inner()) {
+            h.set_allow_all_monitors(allow);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        enforce_overlay_monitor_mode(app, state);
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+
+    fn primary() -> MonitorArea {
+        MonitorArea::new(0, 0, 1920, 1040)
+    }
+    fn right() -> MonitorArea {
+        MonitorArea::new(1920, 0, 2560, 1400)
+    }
+    fn left() -> MonitorArea {
+        MonitorArea::new(-1920, -200, 1920, 1080)
+    }
+    fn above() -> MonitorArea {
+        MonitorArea::new(200, -1080, 1920, 1080)
+    }
+
+    #[test]
+    fn virtual_bounds_cover_negative_monitors() {
+        let v = virtual_bounds(&[primary(), right(), left(), above()]).unwrap();
+        assert_eq!(v, MonitorArea::new(-1920, -1080, 6400, 2480));
+        assert!(virtual_bounds(&[]).is_none());
+    }
+
+    #[test]
+    fn monitor_at_finds_positive_and_negative_secondary_monitors() {
+        let mons = [primary(), right(), left(), above()];
+        assert_eq!(monitor_at(&mons, 3000, 500), Some(right()));
+        assert_eq!(monitor_at(&mons, -1000, 100), Some(left()));
+        assert_eq!(monitor_at(&mons, 800, -500), Some(above()));
+        assert_eq!(monitor_at(&mons, 500, 500), Some(primary()));
+        // gap: nearest monitor wins
+        assert_eq!(monitor_at(&mons, 1000, -1200), Some(above()));
+    }
+
+    #[test]
+    fn allow_all_lands_on_the_monitor_it_was_dropped_on() {
+        let mons = [primary(), right(), left()];
+        assert_eq!(patrol_monitor(&mons, primary(), 3000, 1200, 184, true), right());
+        assert_eq!(patrol_monitor(&mons, primary(), -1500, 600, 184, true), left());
+        assert_eq!(patrol_monitor(&mons, primary(), 800, 800, 184, true), primary());
+    }
+
+    #[test]
+    fn disallow_all_always_uses_primary() {
+        let mons = [primary(), right(), left()];
+        assert_eq!(patrol_monitor(&mons, primary(), 3000, 1200, 184, false), primary());
+        assert_eq!(patrol_monitor(&mons, primary(), -1500, 600, 184, false), primary());
+    }
+
+    #[test]
+    fn patrol_ranges_follow_negative_monitor_origins() {
+        assert_eq!(left().x_range(), (-1908, -1920 + 1920 - 184 - 12));
+        assert_eq!(left().x_range(), (-1908, -196));
+        assert_eq!(right().x_range(), (1932, 1920 + 2560 - 184 - 12));
+        assert_eq!(left().floor_y(), -200 + 1080 - 160);
+        // narrow monitor never yields max < min
+        let (a, b) = MonitorArea::new(-100, 0, 120, 100).x_range();
+        assert!(b >= a);
+    }
+
+    #[test]
+    fn drag_is_free_across_virtual_desktop_when_allowed_and_primary_when_locked() {
+        let mons = [primary(), right(), left()];
+        // allowed: can be carried onto negative-x and right-hand monitors
+        assert_eq!(clamp_drag(&mons, primary(), -1500, 300, true), (-1500, 300));
+        assert_eq!(clamp_drag(&mons, primary(), 4000, 300, true), (4000, 300));
+        // but never beyond the virtual desktop
+        assert_eq!(clamp_drag(&mons, primary(), -5000, 300, true).0, -1920);
+        assert_eq!(clamp_drag(&mons, primary(), 9000, 300, true).0, 1920 + 2560 - PET_W);
+        // locked: stays on the primary monitor
+        assert_eq!(clamp_drag(&mons, primary(), -1500, 300, false), (0, 300));
+        assert_eq!(clamp_drag(&mons, primary(), 4000, 300, false), (1920 - PET_W, 300));
+    }
+
+    #[test]
+    fn overlay_stays_where_dropped_on_other_monitors_when_allowed() {
+        let mons = [primary(), right(), left()];
+        assert_eq!(overlay_correction(&mons, primary(), 3000, 1190, true), None);
+        assert_eq!(overlay_correction(&mons, primary(), -1500, 600, true), None);
+        assert_eq!(overlay_correction(&mons, primary(), 900, 830, true), None);
+    }
+
+    #[test]
+    fn overlay_off_screen_is_rescued_to_nearest_monitor() {
+        let mons = [primary(), right(), left()];
+        let (nx, ny) = overlay_correction(&mons, primary(), -6000, 300, true).unwrap();
+        assert!((-1908..=-196).contains(&nx), "nx={}", nx);
+        assert!(ny <= left().floor_y());
+    }
+
+    #[test]
+    fn overlay_returns_to_primary_when_all_monitors_disabled() {
+        let mons = [primary(), right(), left()];
+        let (nx, ny) = overlay_correction(&mons, primary(), 3000, 1190, false).unwrap();
+        assert_eq!(nx, 1920 - PET_W - PET_EDGE);
+        assert_eq!(ny, primary().floor_y());
+        let (nx, ny) = overlay_correction(&mons, primary(), -1500, 400, false).unwrap();
+        assert_eq!(nx, PET_EDGE);
+        assert_eq!(ny, primary().floor_y());
+        // already on primary: untouched
+        assert_eq!(overlay_correction(&mons, primary(), 900, 830, false), None);
+    }
+
+    #[test]
+    fn settings_default_to_all_monitors_and_round_trip() {
+        assert!(PetSettings::default().pet_allow_all_monitors);
+        // existing / older configs without the field deserialize cleanly
+        assert!(parse_pet_settings("{}").pet_allow_all_monitors);
+        assert!(parse_pet_settings("not json").pet_allow_all_monitors);
+        assert!(!parse_pet_settings(r#"{"pet_allow_all_monitors": false}"#).pet_allow_all_monitors);
+        let off = PetSettings { pet_allow_all_monitors: false };
+        let json = serde_json::to_string(&off).unwrap();
+        assert_eq!(parse_pet_settings(&json), off);
+    }
+
+    #[test]
+    fn settings_persist_to_disk() {
+        let dir = std::env::temp_dir().join(format!("barycenter-pet-settings-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(load_pet_settings(&dir).pet_allow_all_monitors);
+        save_pet_settings(&dir, &PetSettings { pet_allow_all_monitors: false }).unwrap();
+        assert!(!load_pet_settings(&dir).pet_allow_all_monitors);
+        save_pet_settings(&dir, &PetSettings { pet_allow_all_monitors: true }).unwrap();
+        assert!(load_pet_settings(&dir).pet_allow_all_monitors);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
