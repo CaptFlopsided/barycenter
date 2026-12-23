@@ -1,0 +1,2257 @@
+#[cfg(windows)]
+use rand::Rng;
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Manager};
+
+pub struct PetState {
+    pub stay_on_monitor: AtomicBool,
+    pub muted: AtomicBool,
+    pub visible: AtomicBool,
+    #[cfg(windows)]
+    pub native: Mutex<Option<win_pet::PetHandle>>,
+}
+
+impl Default for PetState {
+    fn default() -> Self {
+        Self {
+            stay_on_monitor: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            visible: AtomicBool::new(false),
+            #[cfg(windows)]
+            native: Mutex::new(None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PetBounds {
+    pub min_x: i32,
+    pub max_x: i32,
+    pub floor_y: i32,
+    pub cur_x: i32,
+    pub stay_on_monitor: bool,
+    pub muted: bool,
+}
+
+pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> {
+    let (target_x, target_y, mon_min_x, mon_max_x) = if let Some(main_win) = app.get_webview_window("main") {
+        let is_min = main_win.is_minimized().unwrap_or(false);
+        let mon_opt = if is_min {
+            main_win.primary_monitor().ok().flatten()
+        } else {
+            main_win
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| main_win.primary_monitor().ok().flatten())
+        };
+        if let Some(mon) = mon_opt {
+            let wa = mon.work_area();
+            let min_x = wa.position.x + 12;
+            let max_x = (wa.position.x + (wa.size.width as i32) - 184 - 12).max(min_x);
+            let sx = (max_x - 80).clamp(min_x, max_x);
+            let fy = wa.position.y + (wa.size.height as i32) - 160;
+            (sx, fy, min_x, max_x)
+        } else {
+            (2284, 1232, 12, 2364)
+        }
+    } else {
+        (2284, 1232, 12, 2364)
+    };
+    // Route through the shared capped logger so barycenter-ui.log stays size-bounded.
+    crate::log_ui_diag(&format!(
+        "PET_SHOW x={} y={} min_x={} max_x={}",
+        target_x, target_y, mon_min_x, mon_max_x
+    ));
+
+    #[cfg(windows)]
+    {
+        let mut guard = state.native.lock().unwrap();
+        if guard.is_none() {
+            let handle = win_pet::spawn_native_pet(
+                app.clone(),
+                target_x,
+                target_y,
+                mon_min_x,
+                mon_max_x,
+            );
+            *guard = Some(handle);
+        }
+        if let Some(ref h) = *guard {
+            h.show_at(target_x, target_y, mon_min_x, mon_max_x);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let win = ensure_overlay_pet_window(app)?;
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+        win.show().map_err(|e| e.to_string())?;
+        let _ = (mon_min_x, mon_max_x);
+    }
+    state.visible.store(true, Ordering::SeqCst);
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
+    Ok(())
+}
+
+pub fn restore_from_pet(app: &AppHandle, state: &PetState) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if let Some(ref h) = *state.native.lock().unwrap() {
+            h.hide();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(win) = app.get_webview_window("pet") {
+            let _ = win.hide();
+        }
+    }
+    state.visible.store(false, Ordering::SeqCst);
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.unminimize();
+        let _ = main_win.show();
+        let _ = main_win.set_focus();
+        Ok(())
+    } else {
+        Err("Main window not found".to_string())
+    }
+}
+
+pub fn get_pet_bounds(app: &AppHandle, state: &PetState) -> PetBounds {
+    let mut bounds = PetBounds {
+        min_x: 12,
+        max_x: 2364,
+        floor_y: 1232,
+        cur_x: 2284,
+        stay_on_monitor: state.stay_on_monitor.load(Ordering::SeqCst),
+        muted: state.muted.load(Ordering::SeqCst),
+    };
+    if let Some(win) = app.get_webview_window("pet").or_else(|| app.get_webview_window("main")) {
+        if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+            let wa = mon.work_area();
+            bounds.min_x = wa.position.x + 12;
+            bounds.max_x = (wa.position.x + (wa.size.width as i32) - 184 - 12).max(bounds.min_x);
+            bounds.floor_y = wa.position.y + (wa.size.height as i32) - 160;
+        }
+        if let Ok(pos) = win.outer_position() {
+            bounds.cur_x = pos.x;
+        }
+    }
+    bounds
+}
+
+#[cfg(not(windows))]
+fn ensure_overlay_pet_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("pet") {
+        return Ok(win);
+    }
+    tauri::WebviewWindowBuilder::new(app, "pet", tauri::WebviewUrl::App("pet.html".into()))
+        .title("Barycenter Companion")
+        .inner_size(184.0, 210.0)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .visible(false)
+        .focused(false)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimState {
+    Idle,
+    Walk,
+    Wave,
+    /// Pinwheel / starfish sprint (also used by the menu's "Pinwheel Roll").
+    WheelRoll,
+    /// Wind-up crouch before the pinwheel sprint.
+    WheelWindup,
+    /// Brake-lean + snap upright after the pinwheel sprint.
+    WheelBrake,
+    Moonwalk,
+    Levitate,
+    Scan,
+    Pushups,
+    Domino,
+    VictoryHop,
+    /// Being carried by the mouse (drag).
+    Held,
+    /// Just dropped: falling / landed with a cheeky flash.
+    Drop,
+}
+
+/// Extra per-frame inputs for trick rendering (kept separate so the core
+/// renderer signature stays small).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub struct FrameFx {
+    /// Seconds elapsed inside the current state.
+    pub anim_t: f64,
+    /// Total duration of the current timed trick.
+    pub anim_dur: f64,
+    /// -1..1 lean toward a nearby cursor (0 = none).
+    pub lean: f64,
+    /// Pixels the window is above the taskbar floor (drag / drop).
+    pub air: f64,
+    /// Caption shown in the floating holo readout ("" = hidden).
+    pub caption: String,
+    /// 0..1 caption opacity.
+    pub caption_alpha: f64,
+    /// Hands-Free listening is active.
+    pub listening: bool,
+}
+
+#[cfg(windows)]
+impl Default for FrameFx {
+    fn default() -> Self {
+        Self { anim_t: 0.0, anim_dur: 1.0, lean: 0.0, air: 0.0, caption: String::new(), caption_alpha: 0.0, listening: false }
+    }
+}
+
+#[cfg(windows)]
+fn smooth(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// 3x5 pixel font glyphs (rows top->bottom, 3 bits, bit 2 = left column).
+#[cfg(windows)]
+fn glyph(c: char) -> [u8; 5] {
+    match c {
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b110, 0b101, 0b101, 0b101, 0b101],
+        'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'Q' => [0b111, 0b101, 0b101, 0b111, 0b001],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b110, 0b001, 0b010, 0b100, 0b111],
+        '3' => [0b110, 0b001, 0b010, 0b001, 0b110],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b110, 0b001, 0b110],
+        '6' => [0b011, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b110],
+        '%' => [0b101, 0b001, 0b010, 0b100, 0b101],
+        '\'' => [0b010, 0b010, 0b000, 0b000, 0b000],
+        '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
+        '?' => [0b110, 0b001, 0b010, 0b000, 0b010],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '<' => [0b001, 0b010, 0b100, 0b010, 0b001],
+        '>' => [0b100, 0b010, 0b001, 0b010, 0b100],
+        _ => [0; 5],
+    }
+}
+
+#[cfg(windows)]
+fn fill_rect(pm: &mut tiny_skia::Pixmap, x: f32, y: f32, w: f32, h: f32, color: tiny_skia::Color) {
+    if let Some(r) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = false;
+        pm.fill_rect(r, &paint, tiny_skia::Transform::identity(), None);
+    }
+}
+
+/// Floating holographic readout above Barycenter (crisp 3x5 pixel font).
+#[cfg(windows)]
+fn draw_caption(pm: &mut tiny_skia::Pixmap, text: &str, alpha: f64, t: f64) {
+    if text.is_empty() || alpha <= 0.02 {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let n = text.chars().count() as f32;
+    let px = if n > 13.0 { 1.0f32 } else { 2.0f32 };
+    let adv = 4.0 * px;
+    let tw = n * adv - px;
+    let th = 5.0 * px;
+    let pad_x = 5.0f32;
+    let pad_y = 3.0f32;
+    let bw = tw + pad_x * 2.0;
+    let bh = th + pad_y * 2.0;
+    let bx = ((184.0 - bw) * 0.5).round();
+    let by = 2.0f32;
+    if let Some(r) = tiny_skia::Rect::from_xywh(bx, by, bw, bh) {
+        let rr = tiny_skia::PathBuilder::from_rect(r);
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(tiny_skia::Color::from_rgba8(6, 14, 22, clamp_u8(215.0 * a)));
+        paint.anti_alias = true;
+        pm.fill_path(&rr, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        paint.set_color(tiny_skia::Color::from_rgba8(90, 220, 240, clamp_u8(200.0 * a)));
+        pm.stroke_path(&rr, &paint, &tiny_skia::Stroke { width: 1.0, ..Default::default() }, tiny_skia::Transform::identity(), None);
+    }
+    // little pointer tail
+    stroke_line(pm, (92.0, by + bh), (92.0, by + bh + 3.0), tiny_skia::Color::from_rgba8(90, 220, 240, clamp_u8(170.0 * a)), 1.0);
+    let flicker = 0.88 + 0.12 * (t * 23.0).sin().abs();
+    let col = tiny_skia::Color::from_rgba8(140, 240, 250, clamp_u8(255.0 * a * flicker));
+    let glow = tiny_skia::Color::from_rgba8(60, 200, 230, clamp_u8(70.0 * a));
+    let x0 = (bx + pad_x).round();
+    let y0 = (by + pad_y).round();
+    for (i, ch) in text.chars().enumerate() {
+        let g = glyph(ch.to_ascii_uppercase());
+        for (row, bits) in g.iter().enumerate() {
+            for colb in 0..3 {
+                if bits & (1 << (2 - colb)) != 0 {
+                    let x = x0 + i as f32 * adv + colb as f32 * px;
+                    let y = y0 + row as f32 * px;
+                    fill_rect(pm, x - 0.5, y - 0.5, px + 1.0, px + 1.0, glow);
+                    fill_rect(pm, x, y, px, px, col);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg(windows)]
+struct Vec3(f64, f64, f64);
+
+#[cfg(windows)]
+impl Vec3 {
+    fn add(self, b: Self) -> Self { Self(self.0 + b.0, self.1 + b.1, self.2 + b.2) }
+    fn sub(self, b: Self) -> Self { Self(self.0 - b.0, self.1 - b.1, self.2 - b.2) }
+    fn scale(self, s: f64) -> Self { Self(self.0 * s, self.1 * s, self.2 * s) }
+    fn dot(self, b: Self) -> f64 { self.0 * b.0 + self.1 * b.1 + self.2 * b.2 }
+    fn cross(self, b: Self) -> Self {
+        Self(
+            self.1 * b.2 - self.2 * b.1,
+            self.2 * b.0 - self.0 * b.2,
+            self.0 * b.1 - self.1 * b.0,
+        )
+    }
+    fn norm(self) -> Self {
+        let l = (self.0 * self.0 + self.1 * self.1 + self.2 * self.2).sqrt();
+        if l > 1e-8 { Self(self.0 / l, self.1 / l, self.2 / l) } else { Self(0.0, 0.0, 1.0) }
+    }
+    fn rot_x(self, r: f64) -> Self {
+        let (s, c) = r.sin_cos();
+        Self(self.0, self.1 * c - self.2 * s, self.1 * s + self.2 * c)
+    }
+    fn rot_y(self, r: f64) -> Self {
+        let (s, c) = r.sin_cos();
+        Self(self.0 * c + self.2 * s, self.1, -self.0 * s + self.2 * c)
+    }
+    fn rot_z(self, r: f64) -> Self {
+        let (s, c) = r.sin_cos();
+        Self(self.0 * c - self.1 * s, self.0 * s + self.1 * c, self.2)
+    }
+}
+
+#[cfg(windows)]
+struct Face3D {
+    p: [(f32, f32); 4],
+    avg_z: f64,
+    normal: Vec3,
+    slab_idx: i32,
+    kind: usize,
+    ao: f64,
+}
+
+#[cfg(windows)]
+fn clamp_u8(v: f64) -> u8 {
+    v.clamp(0.0, 255.0).round() as u8
+}
+
+#[cfg(windows)]
+fn map_uv(p: [(f32, f32); 4], u: f32, v: f32) -> (f32, f32) {
+    let tx = p[0].0 + (p[1].0 - p[0].0) * u;
+    let ty = p[0].1 + (p[1].1 - p[0].1) * u;
+    let bx = p[3].0 + (p[2].0 - p[3].0) * u;
+    let by = p[3].1 + (p[2].1 - p[3].1) * u;
+    (tx + (bx - tx) * v, ty + (by - ty) * v)
+}
+
+#[cfg(windows)]
+fn quad_path(p: [(f32, f32); 4]) -> Option<tiny_skia::Path> {
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(p[0].0, p[0].1);
+    pb.line_to(p[1].0, p[1].1);
+    pb.line_to(p[2].0, p[2].1);
+    pb.line_to(p[3].0, p[3].1);
+    pb.close();
+    pb.finish()
+}
+
+#[cfg(windows)]
+fn stroke_line(pm: &mut tiny_skia::Pixmap, a: (f32, f32), b: (f32, f32), color: tiny_skia::Color, width: f32) {
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(a.0, a.1);
+    pb.line_to(b.0, b.1);
+    if let Some(path) = pb.finish() {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = tiny_skia::Stroke { width, ..Default::default() };
+        pm.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+    }
+}
+
+#[cfg(windows)]
+fn fill_circle(pm: &mut tiny_skia::Pixmap, cx: f32, cy: f32, r: f32, color: tiny_skia::Color) {
+    if let Some(path) = tiny_skia::PathBuilder::from_circle(cx, cy, r) {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub fn render_barycenter_frame(
+    pm: &mut tiny_skia::Pixmap,
+    t: f64,
+    state: AnimState,
+    facing: i32,
+    walk_cycle: f64,
+    wheel_angle: f64,
+    wheel_blend: f64,
+    landing_squash: f64,
+    fx: &FrameFx,
+) {
+    render_barycenter_base(pm, t, state, facing, walk_cycle, wheel_angle, wheel_blend, landing_squash, fx);
+}
+
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn render_barycenter_base(
+    pm: &mut tiny_skia::Pixmap,
+    t: f64,
+    state: AnimState,
+    facing: i32,
+    walk_cycle: f64,
+    wheel_angle: f64,
+    wheel_blend: f64,
+    landing_squash: f64,
+    fx: &FrameFx,
+) {
+    pm.fill(tiny_skia::Color::TRANSPARENT);
+    if fx.listening {
+        let pulse = 0.55 + 0.45 * ((t * 3.4).sin().abs());
+        fill_circle(pm, 92.0, 108.0, 78.0, tiny_skia::Color::from_rgba8(40, 210, 230, clamp_u8(38.0 * pulse)));
+        fill_circle(pm, 92.0, 108.0, 62.0, tiny_skia::Color::from_rgba8(70, 230, 245, clamp_u8(28.0 * pulse)));
+    }
+    let at = fx.anim_t;
+    let prog = if fx.anim_dur > 0.01 { (fx.anim_t / fx.anim_dur).clamp(0.0, 1.0) } else { 1.0 };
+
+    let key_light = Vec3(-0.42, 0.58, 0.70).norm();
+    let rim_light = Vec3(0.65, 0.25, 0.35).norm();
+    let view_dir = Vec3(0.0, 0.0, 1.0);
+
+    let mut slab_pitch = [0.0f64; 4];
+    let mut slab_lift = [0.0f64; 4];
+    let mut slab_roll = [0.0f64; 4];
+    let mut slab_dx = [0.0f64; 4];
+    let fdir = facing as f64;
+    let mut body_yaw_deg = fdir * 20.0 + (t * 0.7).sin() * 2.5;
+    let mut body_pitch_deg = -6.5 + (t * 0.5).cos() * 1.0;
+    let mut body_roll_deg = (t * 0.6).sin() * 0.7;
+    let mut body_lift = (t * 1.8).sin() * 0.5;
+    let mut underglow = 0.0f64;
+    let mut scan_beam = 0.0f64; // 0 = off, else intensity
+    let mut cue_cyan = 0.0f64;
+    let mut split_gap = 0.0f64;
+    // Cursor curiosity: lean / turn slightly toward a nearby cursor while relaxed.
+    if fx.lean.abs() > 0.01 && matches!(state, AnimState::Idle | AnimState::Walk) {
+        body_roll_deg += fx.lean * 5.0;
+        body_yaw_deg += fx.lean * 9.0;
+    }
+
+    match state {
+        AnimState::Walk => {
+            let s = walk_cycle.sin();
+            let c = walk_cycle.cos();
+            let outer_pitch = 0.34 * s + 0.06 * fdir;
+            let inner_pitch = -0.28 * s - 0.04 * fdir;
+            let step_arc = (walk_cycle * 2.0).sin().max(0.0);
+            slab_pitch = [outer_pitch, inner_pitch, inner_pitch, outer_pitch * 0.96];
+            slab_lift[1] = 4.2 * step_arc;
+            slab_lift[2] = 4.2 * step_arc;
+            body_lift = 2.6 * s.abs();
+            body_pitch_deg += -4.5 * c.abs();
+            body_yaw_deg = fdir * 27.0;
+            body_roll_deg = fdir * (-3.2 + 1.8 * c);
+        }
+        AnimState::Wave => {
+            let w = (t * 10.5).sin();
+            body_yaw_deg = fdir * 10.0 + w * 4.0;
+            body_pitch_deg = -4.0;
+            slab_roll[0] = 0.16 + 0.06 * w;
+            slab_roll[3] = -0.14 - 0.04 * w;
+            slab_pitch[0] = -0.14 * w.abs();
+        }
+        AnimState::WheelWindup => {
+            // Crouch and shiver while the slabs rev up into the wheel.
+            let k = smooth(prog);
+            body_lift = -7.0 * k + (at * 40.0).sin() * 0.8 * k;
+            body_pitch_deg = -6.5 + 9.0 * k;
+            slab_pitch[0] = 0.25 * k;
+            slab_pitch[3] = -0.25 * k;
+            cue_cyan = k;
+        }
+        AnimState::WheelRoll => {
+            cue_cyan = 1.0;
+        }
+        AnimState::WheelBrake => {
+            // Brake-lean forward, then spring back upright.
+            let k = (1.0 - prog).max(0.0);
+            body_pitch_deg = -6.5 + fdir * 0.0 - 16.0 * k * (prog * std::f64::consts::PI * 1.5).cos().abs().max(0.3);
+            body_lift = -2.0 * k;
+            cue_cyan = k;
+        }
+        AnimState::Moonwalk => {
+            let ph = at * 7.0;
+            let s = ph.sin();
+            let c = ph.cos();
+            // Alternating slab-leg stride, gliding backward, with a swagger tilt.
+            slab_pitch = [0.30 * s, -0.22 * s, -0.22 * s, 0.28 * s];
+            slab_lift[0] = 3.5 * s.max(0.0);
+            slab_lift[3] = 3.5 * (-s).max(0.0);
+            slab_lift[1] = 2.0 * c.max(0.0);
+            slab_lift[2] = 2.0 * (-c).max(0.0);
+            body_lift = 1.2 + 0.8 * (ph * 2.0).sin().abs();
+            body_roll_deg = 4.5 * s;
+            body_yaw_deg = fdir * 8.0;
+            body_pitch_deg = -3.0;
+        }
+        AnimState::Levitate => {
+            // Rise, hover + 360 pirouette with accordion split, then settle.
+            let up = smooth(prog / 0.22);
+            let down = smooth((prog - 0.78) / 0.22);
+            let h = up * (1.0 - down);
+            let spin = smooth((prog - 0.24) / 0.52);
+            let split = smooth((prog - 0.30) / 0.14) * (1.0 - smooth((prog - 0.62) / 0.14));
+            body_lift = 24.0 * h + (at * 5.0).sin() * 1.6 * h;
+            body_yaw_deg = fdir * 20.0 + spin * 360.0 * fdir;
+            body_pitch_deg = -6.5 + 4.0 * h;
+            body_roll_deg = 0.0;
+            split_gap = split;
+            for i in 0..4 {
+                slab_dx[i] = (i as f64 - 1.5) * 7.0 * split;
+                slab_lift[i] = (if i == 1 || i == 2 { 5.0 } else { 2.0 }) * split;
+            }
+            underglow = h;
+        }
+        AnimState::Scan => {
+            // Curious head-tilt, arms-akimbo outer slabs, radar sweep.
+            let inn = smooth(prog / 0.18);
+            let out = smooth((prog - 0.84) / 0.16);
+            let k = inn * (1.0 - out);
+            let sweep = (at * 2.6).sin();
+            body_roll_deg = 11.0 * k * fdir;
+            body_pitch_deg = -6.5 - 5.0 * k;
+            body_yaw_deg = fdir * 14.0 + sweep * 16.0 * k;
+            slab_roll[0] = 0.34 * k;
+            slab_roll[3] = -0.34 * k;
+            slab_lift[0] = 3.0 * k;
+            slab_lift[3] = 3.0 * k;
+            scan_beam = k;
+        }
+        AnimState::Pushups => {
+            let inn = smooth(prog / 0.12);
+            let out = smooth((prog - 0.88) / 0.12);
+            let k = inn * (1.0 - out);
+            // Tip forward onto the "arms", bob up and down.
+            let bob = (at * 6.5).sin();
+            body_pitch_deg = -6.5 - 62.0 * k;
+            body_lift = -30.0 * k + 4.0 * bob * k;
+            slab_pitch[0] = 0.5 * k;
+            slab_pitch[3] = 0.5 * k;
+            slab_pitch[1] = -0.15 * bob * k;
+            slab_pitch[2] = -0.15 * bob * k;
+        }
+        AnimState::Domino => {
+            let inn = smooth(prog / 0.1);
+            let out = smooth((prog - 0.9) / 0.1);
+            let k = inn * (1.0 - out);
+            for i in 0..4 {
+                let w = (at * 5.0 - i as f64 * 0.75).sin().max(0.0);
+                slab_lift[i] = 13.0 * w * k;
+                slab_roll[i] = 0.10 * w * k * if i < 2 { -1.0 } else { 1.0 };
+            }
+            body_yaw_deg = fdir * 6.0;
+        }
+        AnimState::VictoryHop => {
+            let hop = (prog * std::f64::consts::PI * 3.0).sin().abs();
+            let idx = (prog * 3.0).floor();
+            let amp = if idx >= 2.0 { 26.0 } else { 14.0 };
+            body_lift = amp * hop;
+            let air = hop;
+            slab_roll[0] = -0.42 * air;
+            slab_roll[3] = 0.42 * air;
+            slab_pitch[1] = 0.2 * air;
+            slab_pitch[2] = -0.2 * air;
+            body_yaw_deg = fdir * 12.0;
+            cue_cyan = air * 0.6;
+        }
+        AnimState::Held => {
+            // Dangling: wiggle and kick the slab legs.
+            let w = (t * 11.0).sin();
+            let w2 = (t * 8.0 + 1.3).sin();
+            body_roll_deg = 7.0 * w;
+            slab_pitch[0] = 0.45 * w2;
+            slab_pitch[3] = -0.45 * w2;
+            slab_pitch[1] = -0.35 * w;
+            slab_pitch[2] = 0.35 * w;
+            slab_roll[0] = -0.12;
+            slab_roll[3] = 0.12;
+            body_lift = 2.0;
+        }
+        AnimState::Drop if fx.air > 1.0 => {
+                // Falling: slabs flail upward.
+                slab_roll[0] = -0.5;
+                slab_roll[3] = 0.5;
+                slab_pitch[1] = -0.3;
+                slab_pitch[2] = 0.3;
+            }
+        _ => {}
+    }
+
+    let scale_y = 1.0 - 0.07 * landing_squash;
+    let scale_x = 1.0 + 0.04 * landing_squash;
+    body_lift -= 4.0 * landing_squash;
+
+    if wheel_blend > 0.02 {
+        body_yaw_deg = body_yaw_deg * (1.0 - wheel_blend) + fdir * 55.0 * wheel_blend;
+        body_pitch_deg = body_pitch_deg * (1.0 - wheel_blend) + (-3.0) * wheel_blend;
+        body_roll_deg *= 1.0 - wheel_blend;
+    }
+
+    let body_yaw = body_yaw_deg.to_radians();
+    let body_pitch = body_pitch_deg.to_radians();
+    let body_roll = body_roll_deg.to_radians();
+
+    let cx = 92.0f64;
+    let focal = 470.0f64;
+    let cam_z = 375.0f64;
+    let yoff = (pm.height() as f64 - 184.0).max(0.0);
+    let base_cy = 92.0f64;
+    let feet_y = 160.0f64 + yoff;
+
+    let sw = 15.6f64;
+    let sh = 108.0f64;
+    let sd = 20.5f64;
+    let gap = 1.55f64;
+    let slab_x = [
+        -1.5 * (sw + gap),
+        -0.5 * (sw + gap),
+         0.5 * (sw + gap),
+         1.5 * (sw + gap),
+    ];
+
+    let transform_body = |p: Vec3| -> Vec3 {
+        let q = p.rot_z(body_roll).rot_x(body_pitch).rot_y(body_yaw);
+        Vec3(q.0, q.1 + body_lift, q.2)
+    };
+    let project = |p: Vec3| -> (f32, f32) {
+        let dz = (cam_z - p.2).max(40.0);
+        let sc = focal / dz;
+        ((cx + p.0 * sc) as f32, (base_cy + yoff - p.1 * sc) as f32)
+    };
+
+    let quad_idx: [[usize; 4]; 6] = [
+        [0, 1, 2, 3],
+        [5, 4, 7, 6],
+        [4, 0, 3, 7],
+        [1, 5, 6, 2],
+        [4, 5, 1, 0],
+        [3, 2, 6, 7],
+    ];
+    let stagger = [0.0f64, 90.0, 45.0, 135.0];
+    let wheel_rad = wheel_angle.to_radians();
+
+    let mut faces: Vec<Face3D> = Vec::with_capacity(32);
+    let mut min_foot_x = 999.0f32;
+    let mut max_foot_x = -999.0f32;
+
+    for s_idx in 0..4 {
+        let (hw, hh, hd) = (sw * 0.5, sh * 0.5, sd * 0.5);
+        let verts = [
+            Vec3(-hw,  hh,  hd), Vec3( hw,  hh,  hd), Vec3( hw, -hh,  hd), Vec3(-hw, -hh,  hd),
+            Vec3(-hw,  hh, -hd), Vec3( hw,  hh, -hd), Vec3( hw, -hh, -hd), Vec3(-hw, -hh, -hd),
+        ];
+        let mut tv = [Vec3(0.0, 0.0, 0.0); 8];
+        let mut pv = [(0.0f32, 0.0f32); 8];
+        let x_base = slab_x[s_idx];
+
+        for k in 0..8 {
+            let v = Vec3(verts[k].0 * scale_x, verts[k].1 * scale_y, verts[k].2);
+            let mut ps = v.rot_x(slab_pitch[s_idx]).rot_z(slab_roll[s_idx]);
+            ps = Vec3(ps.0 + x_base + slab_dx[s_idx], ps.1 + slab_lift[s_idx], ps.2);
+            if split_gap > 0.001 {
+                ps.2 += (if s_idx % 2 == 0 { 4.0 } else { -4.0 }) * split_gap;
+            }
+            let p = if wheel_blend > 0.001 {
+                let pitch_w = wheel_rad + stagger[s_idx].to_radians();
+                let mut pw = v.rot_x(pitch_w);
+                pw = Vec3(pw.0 + x_base * 1.85, pw.1 + 7.0, pw.2);
+                Vec3(
+                    ps.0 + (pw.0 - ps.0) * wheel_blend,
+                    ps.1 + (pw.1 - ps.1) * wheel_blend,
+                    ps.2 + (pw.2 - ps.2) * wheel_blend,
+                )
+            } else {
+                ps
+            };
+            tv[k] = transform_body(p);
+            pv[k] = project(tv[k]);
+            if pv[k].1 > (feet_y as f32) - 26.0 {
+                min_foot_x = min_foot_x.min(pv[k].0);
+                max_foot_x = max_foot_x.max(pv[k].0);
+            }
+        }
+
+        for (f, &[i0, i1, i2, i3]) in quad_idx.iter().enumerate() {
+            let n = tv[i3].sub(tv[i0]).cross(tv[i1].sub(tv[i0])).norm();
+            let center = tv[i0].add(tv[i1]).add(tv[i2]).add(tv[i3]).scale(0.25);
+            let to_cam = Vec3(0.0, 0.0, cam_z).sub(center).norm();
+            if n.dot(to_cam) <= 0.01 {
+                continue;
+            }
+            let mut ao = 1.0;
+            if wheel_blend < 0.1 {
+                if f == 2 && s_idx > 0 { ao = 0.56; }
+                if f == 3 && s_idx < 3 { ao = 0.56; }
+            }
+            faces.push(Face3D {
+                p: [pv[i0], pv[i1], pv[i2], pv[i3]],
+                avg_z: center.2,
+                normal: n,
+                slab_idx: s_idx as i32,
+                kind: f,
+                ao,
+            });
+        }
+    }
+
+    let ax_w = 28.0 + 9.0 * wheel_blend;
+    let apv = [
+        project(transform_body(Vec3(-ax_w,  5.2, 5.2))),
+        project(transform_body(Vec3( ax_w,  5.2, 5.2))),
+        project(transform_body(Vec3( ax_w, -5.2, 5.2))),
+        project(transform_body(Vec3(-ax_w, -5.2, 5.2))),
+    ];
+    faces.push(Face3D { p: apv, avg_z: -6.0, normal: Vec3(0.0, 0.0, 1.0), slab_idx: -1, kind: 6, ao: 1.0 });
+
+    let air_total = (fx.air.max(0.0) + body_lift.max(0.0) * 1.25).min(160.0);
+    let shrink = 1.0 / (1.0 + air_total / 38.0);
+    let shadow_a = (130.0 * (0.35 + 0.65 * shrink)).round();
+    let sx_center = if min_foot_x < max_foot_x { (min_foot_x + max_foot_x) * 0.5 } else { cx as f32 };
+    let sx_rad = (if min_foot_x < max_foot_x { ((max_foot_x - min_foot_x) * 0.56 + 10.0).max(30.0) } else { 38.0 }) * shrink as f32;
+    if underglow > 0.02 {
+        // cyan underside glow while levitating
+        let gr = sx_rad * 1.35 + 8.0;
+        if let Some(gp) = tiny_skia::PathBuilder::from_circle(0.0, 0.0, gr) {
+            if let Some(gg) = tiny_skia::RadialGradient::new(
+                tiny_skia::Point::from_xy(0.0, 0.0),
+                tiny_skia::Point::from_xy(0.0, 0.0),
+                gr,
+                vec![
+                    tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(70, 225, 245, clamp_u8(150.0 * underglow))),
+                    tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(70, 225, 245, 0)),
+                ],
+                tiny_skia::SpreadMode::Pad,
+                tiny_skia::Transform::identity(),
+            ) {
+                let paint = tiny_skia::Paint { shader: gg, anti_alias: true, ..Default::default() };
+                let ts = tiny_skia::Transform::from_scale(1.0, 0.20).post_translate(sx_center, (feet_y as f32) + 1.0);
+                pm.fill_path(&gp, &paint, tiny_skia::FillRule::Winding, ts, None);
+            }
+        }
+    }
+    if let Some(sh_path) = tiny_skia::PathBuilder::from_circle(0.0, 0.0, sx_rad.max(4.0)) {
+        if let Some(sh_grad) = tiny_skia::RadialGradient::new(
+            tiny_skia::Point::from_xy(0.0, 0.0),
+            tiny_skia::Point::from_xy(0.0, 0.0),
+            sx_rad.max(4.0),
+            vec![
+                tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(6, 10, 16, clamp_u8(shadow_a))),
+                tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(6, 10, 16, 0)),
+            ],
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::Transform::identity(),
+        ) {
+            let paint = tiny_skia::Paint { shader: sh_grad, anti_alias: true, ..Default::default() };
+            let ts = tiny_skia::Transform::from_scale(1.0, 0.14).post_translate(sx_center, (feet_y as f32) + 1.5);
+            pm.fill_path(&sh_path, &paint, tiny_skia::FillRule::Winding, ts, None);
+        }
+    }
+
+    faces.sort_by(|a, b| a.avg_z.partial_cmp(&b.avg_z).unwrap_or(std::cmp::Ordering::Equal));
+
+    for fc in &faces {
+        let Some(path) = quad_path(fc.p) else { continue };
+        if fc.kind == 6 {
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color_rgba8(22, 29, 36, 255);
+            paint.anti_alias = true;
+            pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+            continue;
+        }
+
+        let ndl1 = fc.normal.dot(key_light).max(0.0);
+        let ndl2 = fc.normal.dot(rim_light).max(0.0);
+        let half_vec = key_light.add(view_dir).norm();
+        let spec = fc.normal.dot(half_vec).max(0.0).powf(26.0);
+
+        let slab_tone = if fc.slab_idx == 0 || fc.slab_idx == 3 { 0.90 } else { 1.00 };
+        let lit = (0.30 + 0.58 * ndl1 + 0.22 * ndl2) * fc.ao * slab_tone;
+        let hi = (lit + 0.34 * spec + 0.10).min(1.22);
+        let lo = (lit * 0.72).max(0.14);
+
+        let top_c = tiny_skia::Color::from_rgba8(clamp_u8(hi * 204.0), clamp_u8(hi * 212.0), clamp_u8(hi * 220.0), 255);
+        let mid_c = tiny_skia::Color::from_rgba8(clamp_u8(lit * 188.0), clamp_u8(lit * 197.0), clamp_u8(lit * 206.0), 255);
+        let bot_c = tiny_skia::Color::from_rgba8(clamp_u8(lo * 176.0), clamp_u8(lo * 186.0), clamp_u8(lo * 196.0), 255);
+
+        if let Some(grad) = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(fc.p[0].0, fc.p[0].1),
+            tiny_skia::Point::from_xy(fc.p[2].0, fc.p[2].1),
+            vec![
+                tiny_skia::GradientStop::new(0.0, top_c),
+                tiny_skia::GradientStop::new(0.45, mid_c),
+                tiny_skia::GradientStop::new(0.62, top_c),
+                tiny_skia::GradientStop::new(1.0, bot_c),
+            ],
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::Transform::identity(),
+        ) {
+            let paint = tiny_skia::Paint { shader: grad, anti_alias: true, ..Default::default() };
+            pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        }
+
+        let edge_a = clamp_u8(115.0 + 125.0 * ndl1 + 70.0 * spec);
+        let lit_edge = tiny_skia::Color::from_rgba8(236, 245, 252, edge_a);
+        let dark_edge = tiny_skia::Color::from_rgba8(18, 24, 30, 210);
+        stroke_line(pm, fc.p[0], fc.p[1], lit_edge, 0.95);
+        stroke_line(pm, fc.p[0], fc.p[3], lit_edge, 0.95);
+        stroke_line(pm, fc.p[1], fc.p[2], dark_edge, 1.05);
+        stroke_line(pm, fc.p[3], fc.p[2], dark_edge, 1.05);
+
+        if fc.kind == 0 || fc.kind == 2 || fc.kind == 3 {
+            for v in [0.43f32, 0.64, 0.83] {
+                stroke_line(pm, map_uv(fc.p, 0.03, v), map_uv(fc.p, 0.97, v), tiny_skia::Color::from_rgba8(20, 26, 32, 175), 0.9);
+                stroke_line(pm, map_uv(fc.p, 0.03, v + 0.009), map_uv(fc.p, 0.97, v + 0.009), tiny_skia::Color::from_rgba8(235, 244, 252, 90), 0.65);
+            }
+        }
+
+        if fc.kind == 0 {
+            if fc.slab_idx == 0 {
+                stroke_line(pm, map_uv(fc.p, 0.16, 0.15), map_uv(fc.p, 0.84, 0.15), tiny_skia::Color::from_rgba8(24, 30, 38, 215), 1.6);
+                for row in 0..3 {
+                    for col in 0..3 {
+                        if (row + col) % 2 == 0 || row == 0 {
+                            let (dx, dy) = map_uv(fc.p, 0.28 + (col as f32) * 0.22, 0.23 + (row as f32) * 0.032);
+                            fill_circle(pm, dx, dy, 0.9, tiny_skia::Color::from_rgba8(22, 28, 36, 195));
+                        }
+                    }
+                }
+                for k in 0..3 {
+                    let v = 0.885 + (k as f32) * 0.028;
+                    stroke_line(pm, map_uv(fc.p, 0.18, v), map_uv(fc.p, 0.82, v), tiny_skia::Color::from_rgba8(20, 26, 32, 185), 0.95);
+                }
+            } else if fc.slab_idx == 1 || fc.slab_idx == 2 {
+                let scr = [
+                    map_uv(fc.p, 0.13, 0.10),
+                    map_uv(fc.p, 0.87, 0.10),
+                    map_uv(fc.p, 0.87, 0.37),
+                    map_uv(fc.p, 0.13, 0.37),
+                ];
+                if let Some(sp) = quad_path(scr) {
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.set_color_rgba8(10, 16, 24, 255);
+                    paint.anti_alias = true;
+                    pm.fill_path(&sp, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                    paint.set_color_rgba8(59, 74, 90, 255);
+                    pm.stroke_path(&sp, &paint, &tiny_skia::Stroke { width: 0.8, ..Default::default() }, tiny_skia::Transform::identity(), None);
+                }
+                if fc.slab_idx == 1 {
+                    let widths = [0.76f32, 0.54, 0.68, 0.42];
+                    for (idx, w) in widths.iter().enumerate() {
+                        let vv = 0.18 + (idx as f32) * 0.15;
+                        let a = clamp_u8((0.72 + 0.25 * (t * 2.2 + (idx as f64) * 1.1).sin()) * 255.0);
+                        stroke_line(pm, map_uv(scr, 0.14, vv), map_uv(scr, 0.14 + w * 0.72, vv), tiny_skia::Color::from_rgba8(116, 226, 238, a), 1.2);
+                    }
+                    let (lx, ly) = map_uv(scr, 0.32, 0.82);
+                    fill_circle(pm, lx, ly, 3.8, tiny_skia::Color::from_rgba8(255, 184, 76, 85));
+                    fill_circle(pm, lx, ly, 1.4, tiny_skia::Color::from_rgba8(255, 190, 85, 255));
+                } else if cue_cyan > 0.05 || scan_beam > 0.05 || matches!(state, AnimState::Moonwalk | AnimState::Levitate | AnimState::Domino | AnimState::Pushups | AnimState::Held | AnimState::Drop) {
+                    // Trick display: animated equalizer / scan bar + blinking cyan cue light.
+                    if scan_beam > 0.05 {
+                        let sweep = ((at * 1.3).fract() as f32) * 0.72 + 0.14;
+                        stroke_line(pm, map_uv(scr, 0.14, 0.22), map_uv(scr, 0.86, 0.22), tiny_skia::Color::from_rgba8(116, 216, 236, 120), 0.9);
+                        stroke_line(pm, map_uv(scr, sweep, 0.10), map_uv(scr, sweep, 0.62), tiny_skia::Color::from_rgba8(150, 245, 255, clamp_u8(255.0 * scan_beam)), 1.4);
+                    } else {
+                        for k in 0..4 {
+                            let spd = if cue_cyan > 0.05 { 14.0 } else { 7.0 };
+                            let bar_h = 0.22 + 0.50 * ((t * spd + (k as f64) * 0.95).sin().abs() as f32);
+                            let u0 = 0.12 + (k as f32) * 0.21;
+                            let eq = [
+                                map_uv(scr, u0, 0.66 - bar_h * 0.6),
+                                map_uv(scr, u0 + 0.14, 0.66 - bar_h * 0.6),
+                                map_uv(scr, u0 + 0.14, 0.66),
+                                map_uv(scr, u0, 0.66),
+                            ];
+                            if let Some(ep) = quad_path(eq) {
+                                let mut paint = tiny_skia::Paint::default();
+                                paint.set_color_rgba8(110, 228, 246, 255);
+                                paint.anti_alias = true;
+                                pm.fill_path(&ep, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                            }
+                        }
+                    }
+                    let blink = if (t * 5.0).sin() > -0.2 { 1.0 } else { 0.25 };
+                    let (lx, ly) = map_uv(scr, 0.5, 0.84);
+                    let warm = matches!(state, AnimState::Held | AnimState::Drop);
+                    if warm {
+                        fill_circle(pm, lx, ly, 3.6, tiny_skia::Color::from_rgba8(255, 184, 76, clamp_u8(110.0 * blink)));
+                        fill_circle(pm, lx, ly, 1.5, tiny_skia::Color::from_rgba8(255, 196, 96, 255));
+                    } else {
+                        fill_circle(pm, lx, ly, 3.8, tiny_skia::Color::from_rgba8(80, 225, 245, clamp_u8(120.0 * blink)));
+                        fill_circle(pm, lx, ly, 1.5, tiny_skia::Color::from_rgba8(170, 248, 255, 255));
+                    }
+                } else if state == AnimState::Wave {
+                    for k in 0..4 {
+                        let bar_h = 0.22 + 0.56 * ((t * 6.0 + (k as f64) * 0.95).sin().abs() as f32);
+                        let u0 = 0.12 + (k as f32) * 0.21;
+                        let u1 = u0 + 0.14;
+                        let eq = [
+                            map_uv(scr, u0, 0.88 - bar_h),
+                            map_uv(scr, u1, 0.88 - bar_h),
+                            map_uv(scr, u1, 0.88),
+                            map_uv(scr, u0, 0.88),
+                        ];
+                        if let Some(ep) = quad_path(eq) {
+                            let mut paint = tiny_skia::Paint::default();
+                            if k % 2 == 0 { paint.set_color_rgba8(82, 232, 200, 255); }
+                            else { paint.set_color_rgba8(120, 218, 250, 255); }
+                            paint.anti_alias = true;
+                            pm.fill_path(&ep, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                        }
+                    }
+                } else {
+                    stroke_line(pm, map_uv(scr, 0.14, 0.20), map_uv(scr, 0.86, 0.20), tiny_skia::Color::from_rgba8(230, 180, 104, 255), 1.25);
+                    for (idx, vv) in [0.40f32, 0.56, 0.72].iter().enumerate() {
+                        stroke_line(pm, map_uv(scr, 0.14, *vv), map_uv(scr, 0.14 + (0.62 - (idx as f32) * 0.12), *vv), tiny_skia::Color::from_rgba8(116, 216, 236, 195), 1.05);
+                    }
+                }
+            } else if fc.slab_idx == 3 {
+                for k in 0..3 {
+                    let v = 0.885 + (k as f32) * 0.028;
+                    stroke_line(pm, map_uv(fc.p, 0.18, v), map_uv(fc.p, 0.82, v), tiny_skia::Color::from_rgba8(20, 26, 32, 185), 0.95);
+                }
+            }
+        }
+    }
+    if scan_beam > 0.05 {
+        // radar beam projecting from the chest toward the facing side
+        let dirp = if facing >= 0 { 1.0f32 } else { -1.0f32 };
+        let sweep = (at * 2.6).sin() as f32;
+        let ox = 92.0 + dirp * 14.0;
+        let oy = 70.0 + yoff as f32 - body_lift as f32 * 1.2;
+        let len = 46.0f32;
+        for k in -1..=1 {
+            let ang = sweep * 0.45 + k as f32 * 0.16;
+            let ex = ox + dirp * len * ang.cos();
+            let ey = oy + len * ang.sin() * 0.8;
+            let a = if k == 0 { 170.0 } else { 70.0 } * scan_beam;
+            stroke_line(pm, (ox, oy), (ex, ey), tiny_skia::Color::from_rgba8(110, 235, 250, clamp_u8(a)), if k == 0 { 1.4 } else { 0.9 });
+        }
+    }
+    draw_caption(pm, &fx.caption, fx.caption_alpha, t);
+}
+
+#[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
+mod win_pet {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicIsize;
+
+    const WIN_SIZE: i32 = 184;
+    /// Extra transparent headroom above the robot for the holo caption and hops.
+    const HEADROOM: i32 = 26;
+    const WIN_H: i32 = WIN_SIZE + HEADROOM;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const WM_APP_SHOW: u32 = 0x8001;
+    const WM_APP_HIDE: u32 = 0x8002;
+    const HTCAPTION: usize = 2;
+
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    const CS_DBLCLKS: u32 = 0x0008;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const HWND_TOPMOST: isize = -1;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const ULW_ALPHA: u32 = 0x0000_0002;
+    const AC_SRC_OVER: u8 = 0;
+    const AC_SRC_ALPHA: u8 = 1;
+    const DIB_RGB_COLORS: u32 = 0;
+    const BI_RGB: u32 = 0;
+    const MF_STRING: u32 = 0x0000;
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const TPM_NONOTIFY: u32 = 0x0080;
+
+    #[repr(C)]
+    struct POINT { x: i32, y: i32 }
+    #[repr(C)]
+    struct SIZE { cx: i32, cy: i32 }
+    #[repr(C)]
+    struct BLENDFUNCTION { blend_op: u8, blend_flags: u8, source_constant_alpha: u8, alpha_format: u8 }
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        bi_size: u32, bi_width: i32, bi_height: i32, bi_planes: u16, bi_bit_count: u16,
+        bi_compression: u32, bi_size_image: u32, bi_x_pels: i32, bi_y_pels: i32, bi_clr_used: u32, bi_clr_important: u32,
+    }
+    #[repr(C)]
+    struct BITMAPINFO { header: BITMAPINFOHEADER, colors: [u32; 1] }
+    #[repr(C)]
+    struct WNDCLASSW {
+        style: u32,
+        lpfn_wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+        cb_cls_extra: i32, cb_wnd_extra: i32,
+        h_instance: isize, h_icon: isize, h_cursor: isize, h_br_background: isize,
+        lpsz_menu_name: *const u16, lpsz_class_name: *const u16,
+    }
+    #[repr(C)]
+    struct MSG { hwnd: isize, message: u32, w_param: usize, l_param: isize, time: u32, pt: POINT }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(lp: *const WNDCLASSW) -> u16;
+        fn CreateWindowExW(ex: u32, cls: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, inst: isize, param: *mut c_void) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn SetWindowPos(hwnd: isize, insert_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn GetMessageW(msg: *mut MSG, hwnd: isize, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const MSG) -> i32;
+        fn DispatchMessageW(msg: *const MSG) -> isize;
+        fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
+        fn SendMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+        fn ReleaseCapture() -> i32;
+        fn SetTimer(hwnd: isize, id: usize, elapse: u32, func: isize) -> usize;
+        fn KillTimer(hwnd: isize, id: usize) -> i32;
+        fn GetDC(hwnd: isize) -> isize;
+        fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+        fn UpdateLayeredWindow(hwnd: isize, hdc_dst: isize, pt_dst: *const POINT, psize: *const SIZE, hdc_src: isize, pt_src: *const POINT, cr_key: u32, pblend: *const BLENDFUNCTION, flags: u32) -> i32;
+        fn GetCursorPos(pt: *mut POINT) -> i32;
+        fn SetCapture(hwnd: isize) -> isize;
+        fn CreatePopupMenu() -> isize;
+        fn AppendMenuW(hmenu: isize, flags: u32, id: usize, text: *const u16) -> i32;
+        fn TrackPopupMenu(hmenu: isize, flags: u32, x: i32, y: i32, res: i32, hwnd: isize, rect: *const c_void) -> i32;
+        fn DestroyMenu(hmenu: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn LoadCursorW(inst: isize, id: usize) -> isize;
+        fn GetWindowRect(hwnd: isize, rc: *mut [i32; 4]) -> i32;
+        fn SetWindowLongPtrW(hwnd: isize, idx: i32, val: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: isize, idx: i32) -> isize;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: isize) -> isize;
+        fn DeleteDC(hdc: isize) -> i32;
+        fn CreateDIBSection(hdc: isize, pbmi: *const BITMAPINFO, usage: u32, ppv: *mut *mut c_void, hsec: isize, off: u32) -> isize;
+        fn SelectObject(hdc: isize, obj: isize) -> isize;
+        fn DeleteObject(obj: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    // Interactive / trick-director messages (posted so nothing blocks the wnd proc).
+    const WM_APP_CLICK: u32 = 0x8003;
+    const WM_APP_PINWHEEL: u32 = 0x8004;
+    const WM_APP_NEXT: u32 = 0x8005;
+    const WM_APP_DROP: u32 = 0x8006;
+    const VK_LBUTTON: i32 = 0x01;
+    const TIMER_FRAME: usize = 1;
+    const TIMER_CLICK: usize = 2;
+    const DT: f64 = 0.025;
+
+    #[repr(C)]
+    struct TRACKMOUSEEVENT { cb_size: u32, dw_flags: u32, hwnd_track: isize, dw_hover_time: u32 }
+    const TME_LEAVE: u32 = 0x0000_0002;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetDoubleClickTime() -> u32;
+        fn TrackMouseEvent(tme: *mut TRACKMOUSEEVENT) -> i32;
+    }
+    /// Tricks the director can pick (pinwheel handled separately because it travels).
+    const TRICKS: [AnimState; 6] = [
+        AnimState::Moonwalk,
+        AnimState::Levitate,
+        AnimState::Scan,
+        AnimState::Pushups,
+        AnimState::Domino,
+        AnimState::VictoryHop,
+    ];
+    const SCAN_MSGS: [&str; 8] = [
+        "HUMOR 90%", "HONESTY 90%", "LET'S GO", "ONLINE", "SYSTEMS NOMINAL", "READY...", "ALL CLEAR?", "DISCRETION 80%",
+    ];
+
+    struct Shared {
+        x: f64,
+        y: f64,
+        floor_y: f64,
+        vy: f64,
+        min_x: f64,
+        max_x: f64,
+        visible: bool,
+        state: AnimState,
+        facing: i32,
+        phase: f64,
+        walk_cycle: f64,
+        wheel_angle: f64,
+        wheel_blend: f64,
+        landing_squash: f64,
+        state_timer: f64,
+        target_x: Option<f64>,
+        // trick director
+        anim_t: f64,
+        anim_dur: f64,
+        cooldown: f64,
+        last_trick: Option<AnimState>,
+        click_cycle: usize,
+        pending_wheel: bool,
+        caption: String,
+        caption_t: f64,
+        caption_dur: f64,
+        // interaction
+        lean: f64,
+        cursor_near: bool,
+        hover_cd: f64,
+        press_x: i32,
+        press_y: i32,
+        dragging: bool,
+        drop_caption: bool,
+        mouse_inside: bool,
+        listening: bool,
+        pressed: bool,
+    }
+
+    impl Shared {
+        fn new(x: f64, y: f64, min_x: f64, max_x: f64) -> Self {
+            Self {
+                x, y, floor_y: y, vy: 0.0, min_x, max_x,
+                visible: false,
+                state: AnimState::Idle,
+                facing: 1,
+                phase: 1.0,
+                walk_cycle: 0.0,
+                wheel_angle: 0.0,
+                wheel_blend: 0.0,
+                landing_squash: 0.0,
+                state_timer: 1.0,
+                target_x: None,
+                anim_t: 0.0,
+                anim_dur: 1.0,
+                cooldown: 6.0,
+                last_trick: None,
+                click_cycle: 0,
+                pending_wheel: false,
+                caption: String::new(),
+                caption_t: 0.0,
+                caption_dur: 1.0,
+                lean: 0.0,
+                cursor_near: false,
+                hover_cd: 0.0,
+                press_x: 0,
+                press_y: 0,
+                dragging: false,
+                drop_caption: false,
+                mouse_inside: false,
+                listening: false,
+                pressed: false,
+            }
+        }
+
+        fn reset_for_show(&mut self) {
+            self.visible = true;
+            self.state = AnimState::Idle;
+            self.wheel_blend = 0.0;
+            self.state_timer = 1.0;
+            self.target_x = None;
+            self.anim_t = 0.0;
+            self.caption.clear();
+            self.caption_t = 0.0;
+            self.cooldown = 5.0;
+            self.dragging = false;
+            self.pending_wheel = false;
+            self.lean = 0.0;
+            self.cursor_near = false;
+            self.vy = 0.0;
+        }
+
+        fn say(&mut self, text: &str, dur: f64) {
+            self.caption = text.to_string();
+            self.caption_t = 0.0;
+            self.caption_dur = dur.max(0.2);
+        }
+
+        fn caption_alpha(&self) -> f64 {
+            if self.caption.is_empty() || self.caption_t >= self.caption_dur {
+                return 0.0;
+            }
+            let fin = (self.caption_t / 0.18).min(1.0);
+            let fout = ((self.caption_dur - self.caption_t) / 0.35).min(1.0);
+            fin.min(fout).clamp(0.0, 1.0)
+        }
+
+        fn fx(&self) -> FrameFx {
+            FrameFx {
+                anim_t: self.anim_t,
+                anim_dur: self.anim_dur,
+                lean: self.lean,
+                air: (self.floor_y - self.y).max(0.0),
+                caption: if self.caption_alpha() > 0.0 { self.caption.clone() } else { String::new() },
+                caption_alpha: self.caption_alpha(),
+                listening: self.listening,
+            }
+        }
+
+        fn clamp_x(&mut self) {
+            if self.max_x < self.min_x {
+                self.max_x = self.min_x;
+            }
+            if !self.x.is_finite() { self.x = self.min_x; }
+            self.x = self.x.clamp(self.min_x, self.max_x);
+        }
+
+        #[cfg(test)]
+        fn is_trick(st: AnimState) -> bool {
+            matches!(st, AnimState::WheelWindup | AnimState::WheelRoll | AnimState::WheelBrake | AnimState::Moonwalk
+                | AnimState::Levitate | AnimState::Scan | AnimState::Pushups | AnimState::Domino | AnimState::VictoryHop)
+        }
+
+        fn begin(&mut self, st: AnimState, dur: f64) {
+            self.state = st;
+            self.anim_t = 0.0;
+            self.anim_dur = dur;
+            self.target_x = None;
+        }
+
+        fn finish_trick(&mut self) {
+            self.state = AnimState::Idle;
+            self.target_x = None;
+            self.anim_t = 0.0;
+            let mut rng = rand::thread_rng();
+            self.state_timer = 1.0 + rng.gen_range(0.0..1.2);
+            self.cooldown = 11.0 + rng.gen_range(0.0..9.0);
+        }
+
+        /// Direction with the most room (toward the middle if near an edge).
+        fn roomy_dir(&self) -> f64 {
+            let mid = (self.min_x + self.max_x) * 0.5;
+            if self.x > mid { -1.0 } else { 1.0 }
+        }
+
+        fn start_pinwheel(&mut self) {
+            let dir = self.roomy_dir();
+            let room = if dir > 0.0 { self.max_x - self.x } else { self.x - self.min_x };
+            let dist = 420.0f64.min(room).max(0.0);
+            let tx = (self.x + dir * dist).clamp(self.min_x, self.max_x);
+            self.facing = if dir >= 0.0 { 1 } else { -1 };
+            self.begin(AnimState::WheelWindup, 0.55);
+            self.target_x = Some(tx);
+            self.pending_wheel = true;
+            self.last_trick = Some(AnimState::WheelRoll);
+            self.say("ONLINE", 1.6);
+        }
+
+        fn start_trick(&mut self, st: AnimState) {
+            match st {
+                AnimState::WheelRoll | AnimState::WheelWindup => self.start_pinwheel(),
+                AnimState::Moonwalk => {
+                    // face one way, glide the other way
+                    let dir = self.roomy_dir(); // travel direction
+                    self.facing = if dir >= 0.0 { -1 } else { 1 };
+                    let room = if dir > 0.0 { self.max_x - self.x } else { self.x - self.min_x };
+                    let dist = 150.0f64.min(room).max(0.0);
+                    self.begin(AnimState::Moonwalk, 3.0);
+                    self.target_x = Some((self.x + dir * dist).clamp(self.min_x, self.max_x));
+                    self.say("ONLINE", 2.2);
+                    self.last_trick = Some(AnimState::Moonwalk);
+                }
+                AnimState::Levitate => {
+                    self.begin(AnimState::Levitate, 3.4);
+                    self.say("ZERO-G", 2.6);
+                    self.last_trick = Some(AnimState::Levitate);
+                }
+                AnimState::Scan => {
+                    self.begin(AnimState::Scan, 3.8);
+                    let mut rng = rand::thread_rng();
+                    let m = SCAN_MSGS[rng.gen_range(0..SCAN_MSGS.len())];
+                    self.say(m, 3.2);
+                    self.last_trick = Some(AnimState::Scan);
+                }
+                AnimState::Pushups => {
+                    self.begin(AnimState::Pushups, 3.4);
+                    self.say("HUMOR 75%", 2.6);
+                    self.last_trick = Some(AnimState::Pushups);
+                }
+                AnimState::Domino => {
+                    self.begin(AnimState::Domino, 3.0);
+                    let name = crate::identity::current_assistant_name().to_ascii_uppercase();
+                    self.say(&name, 2.2);
+                    self.last_trick = Some(AnimState::Domino);
+                }
+                AnimState::VictoryHop => {
+                    self.begin(AnimState::VictoryHop, 1.9);
+                    self.say("LET'S GO", 1.8);
+                    self.last_trick = Some(AnimState::VictoryHop);
+                }
+                AnimState::Wave => {
+                    self.begin(AnimState::Wave, 2.4);
+                    self.state_timer = 2.4;
+                    self.say("HELLO", 1.8);
+                }
+                _ => {}
+            }
+        }
+
+        /// Single click / tap: cycle to the next trick.
+        fn on_click(&mut self) {
+            if matches!(self.state, AnimState::Held) || self.dragging {
+                return;
+            }
+            // cycle order: pinwheel first so the signature move shows up early
+            let order = [
+                AnimState::WheelRoll, AnimState::Moonwalk, AnimState::Levitate, AnimState::Scan,
+                AnimState::Pushups, AnimState::Domino, AnimState::VictoryHop, AnimState::Wave,
+            ];
+            let st = order[self.click_cycle % order.len()];
+            self.click_cycle = self.click_cycle.wrapping_add(1);
+            self.start_trick(st);
+            self.cooldown = self.cooldown.max(8.0);
+        }
+
+        fn pick_autonomous_trick(&mut self) {
+            let mut rng = rand::thread_rng();
+            if rng.gen_bool(0.22) && self.last_trick != Some(AnimState::WheelRoll) {
+                    self.start_pinwheel();
+                    return;
+                }
+            for _ in 0..6 {
+                let t = TRICKS[rng.gen_range(0..TRICKS.len())];
+                if Some(t) != self.last_trick {
+                    self.start_trick(t);
+                    return;
+                }
+            }
+            self.start_trick(TRICKS[0]);
+        }
+
+        /// Called when the user starts carrying him.
+        fn on_drag_start(&mut self) {
+            self.dragging = true;
+            self.state = AnimState::Held;
+            self.target_x = None;
+            self.anim_t = 0.0;
+            self.anim_dur = 1.0;
+            self.vy = 0.0;
+            self.say("HEY!", 1.2);
+        }
+
+        /// Called after the modal drag loop returns with the final window position.
+        fn on_drag_end(&mut self, wx: f64, wy: f64) {
+            self.dragging = false;
+            self.x = wx;
+            self.clamp_x();
+            // keep him within a sane band above the floor (never lost off-screen)
+            self.y = wy.clamp(self.floor_y - 700.0, self.floor_y);
+            self.vy = 0.0;
+            self.state = AnimState::Drop;
+            self.anim_t = 0.0;
+            self.anim_dur = 1.0;
+            self.target_x = None;
+            self.drop_caption = true;
+            if self.y >= self.floor_y - 1.0 {
+                self.y = self.floor_y;
+                self.landing_squash = 0.8;
+                self.say(if rand::thread_rng().gen_bool(0.5) { "EASY!" } else { "HUMOR 75%" }, 1.8);
+                self.drop_caption = false;
+            }
+        }
+    }
+
+    struct WindowCtx {
+        app: AppHandle,
+        shared: Arc<Mutex<Shared>>,
+        pixmap: tiny_skia::Pixmap,
+        hdc_mem: isize,
+        hbm: isize,
+        old_obj: isize,
+        dib_bits: *mut u8,
+    }
+
+    pub struct PetHandle {
+        hwnd: Arc<AtomicIsize>,
+        shared: Arc<Mutex<Shared>>,
+    }
+
+    impl PetHandle {
+        pub fn show_at(&self, x: i32, y: i32, min_x: i32, max_x: i32) {
+            {
+                let mut s = self.shared.lock().unwrap();
+                s.x = x as f64;
+                s.y = y as f64;
+                s.floor_y = y as f64;
+                s.vy = 0.0;
+                s.min_x = min_x as f64;
+                s.max_x = max_x as f64;
+                s.reset_for_show();
+                s.clamp_x();
+            }
+            for _ in 0..40 {
+                let h = self.hwnd.load(Ordering::SeqCst);
+                if h != 0 {
+                    unsafe { PostMessageW(h, WM_APP_SHOW, 0, 0); }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+
+        pub fn hide(&self) {
+            {
+                let mut s = self.shared.lock().unwrap();
+                s.visible = false;
+            }
+            let h = self.hwnd.load(Ordering::SeqCst);
+            if h != 0 {
+                unsafe { PostMessageW(h, WM_APP_HIDE, 0, 0); }
+            }
+        }
+    }
+
+    pub fn spawn_native_pet(app: AppHandle, x: i32, y: i32, min_x: i32, max_x: i32) -> PetHandle {
+        let hwnd_arc = Arc::new(AtomicIsize::new(0));
+        let shared = Arc::new(Mutex::new(Shared::new(x as f64, y as f64, min_x as f64, max_x as f64)));
+
+        let hwnd_clone = hwnd_arc.clone();
+        let shared_clone = shared.clone();
+
+        std::thread::spawn(move || unsafe {
+            let h_inst = GetModuleHandleW(std::ptr::null());
+            let cls_name = wide("BarycenterNativePetClass");
+            let title = wide("Barycenter Companion");
+            let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfn_wnd_proc: wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: h_inst,
+                h_icon: 0,
+                h_cursor: LoadCursorW(0, 32512),
+                h_br_background: 0,
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: cls_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                x, y - HEADROOM, WIN_SIZE, WIN_H,
+                0, 0, h_inst, std::ptr::null_mut(),
+            );
+            if hwnd == 0 {
+                return;
+            }
+
+            let hdc_screen = GetDC(0);
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            let bmi = BITMAPINFO {
+                header: BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    bi_width: WIN_SIZE,
+                    bi_height: -WIN_H,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels: 0, bi_y_pels: 0, bi_clr_used: 0, bi_clr_important: 0,
+                },
+                colors: [0],
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let hbm = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+            let old_obj = if hbm != 0 { SelectObject(hdc_mem, hbm) } else { 0 };
+            ReleaseDC(0, hdc_screen);
+
+            let ctx = Box::new(WindowCtx {
+                app,
+                shared: shared_clone,
+                pixmap: tiny_skia::Pixmap::new(WIN_SIZE as u32, WIN_H as u32).unwrap(),
+                hdc_mem,
+                hbm,
+                old_obj,
+                dib_bits: bits as *mut u8,
+            });
+            SetWindowLongPtrW(hwnd, -21, Box::into_raw(ctx) as isize);
+            hwnd_clone.store(hwnd, Ordering::SeqCst);
+
+            let mut msg = std::mem::zeroed::<MSG>();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+
+        PetHandle { hwnd: hwnd_arc, shared }
+    }
+
+    unsafe fn paint_layered(hwnd: isize, ctx: &mut WindowCtx) {
+        let (x, y, t, st, facing, wc, wa, wb, sq, fx) = {
+            let s = ctx.shared.lock().unwrap();
+            if !s.visible { return; }
+            (s.x.round() as i32, s.y.round() as i32, s.phase, s.state, s.facing, s.walk_cycle, s.wheel_angle, s.wheel_blend, s.landing_squash, s.fx())
+        };
+
+        render_barycenter_frame(&mut ctx.pixmap, t, st, facing, wc, wa, wb, sq, &fx);
+
+        if ctx.hdc_mem == 0 || ctx.hbm == 0 || ctx.dib_bits.is_null() {
+            return;
+        }
+        let src = ctx.pixmap.data();
+        let dst = std::slice::from_raw_parts_mut(ctx.dib_bits, src.len());
+        for i in (0..src.len()).step_by(4) {
+            dst[i]     = src[i + 2];
+            dst[i + 1] = src[i + 1];
+            dst[i + 2] = src[i];
+            dst[i + 3] = src[i + 3];
+        }
+        let hdc_screen = GetDC(0);
+        let pt_dst = POINT { x, y: y - HEADROOM };
+        let sz = SIZE { cx: WIN_SIZE, cy: WIN_H };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            blend_op: AC_SRC_OVER,
+            blend_flags: 0,
+            source_constant_alpha: 255,
+            alpha_format: AC_SRC_ALPHA,
+        };
+        UpdateLayeredWindow(hwnd, hdc_screen, &pt_dst, &sz, ctx.hdc_mem, &pt_src, 0, &blend, ULW_ALPHA);
+        ReleaseDC(0, hdc_screen);
+    }
+
+    /// Cursor curiosity: called each frame with the cursor position (screen coords).
+    fn update_cursor(s: &mut Shared, cx: f64, cy: f64, dt: f64) {
+        s.hover_cd = (s.hover_cd - dt).max(0.0);
+        let pcx = s.x + WIN_SIZE as f64 * 0.5;
+        let pcy = s.y + 100.0;
+        let dx = cx - pcx;
+        let dy = cy - pcy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let near = dist < 150.0 && !s.dragging;
+        let target = if near && dx.abs() > 6.0 { (dx / 90.0).clamp(-1.0, 1.0) } else { 0.0 };
+        s.lean += (target - s.lean) * (dt * 6.0).min(1.0);
+        if near && !s.cursor_near && s.hover_cd <= 0.0 && matches!(s.state, AnimState::Idle | AnimState::Walk) {
+            // friendly hello when the cursor comes to visit
+            s.state = AnimState::Wave;
+            s.state_timer = 1.6;
+            s.target_x = None;
+            s.anim_t = 0.0;
+            s.say("HEY", 1.4);
+            s.hover_cd = 9.0;
+        }
+        s.cursor_near = near;
+    }
+
+    fn step_state(s: &mut Shared, dt: f64) {
+        s.phase += dt;
+        s.anim_t += dt;
+        s.cooldown = (s.cooldown - dt).max(0.0);
+        if !s.caption.is_empty() {
+            s.caption_t += dt;
+            if s.caption_t >= s.caption_dur {
+                s.caption.clear();
+            }
+        }
+        s.landing_squash = (s.landing_squash - dt * 3.5).max(0.0);
+        s.clamp_x();
+
+        if s.state == AnimState::Held || s.dragging {
+            // Follow the mouse while carried; no physics.
+            s.wheel_blend = (s.wheel_blend - dt * 4.0).max(0.0);
+            return;
+        }
+
+        // gravity (drop / toss)
+        if s.y < s.floor_y - 0.5 {
+            s.vy += 1500.0 * dt;
+            s.y += s.vy * dt;
+            if s.y >= s.floor_y {
+                let impact = s.vy;
+                s.y = s.floor_y;
+                s.vy = if impact > 520.0 { -impact * 0.28 } else { 0.0 }; // little bounce
+                s.landing_squash = (0.45 + impact / 1400.0).min(1.0);
+                if s.vy == 0.0 && s.state == AnimState::Drop && s.drop_caption {
+                    s.say(if rand::thread_rng().gen_bool(0.5) { "EASY!" } else { "HUMOR 75%" }, 1.8);
+                    s.drop_caption = false;
+                    s.anim_t = 0.0;
+                }
+            }
+        } else if s.vy < 0.0 {
+            // bouncing upward
+            s.vy += 1500.0 * dt;
+            s.y += s.vy * dt;
+        } else {
+            s.y = s.floor_y;
+            s.vy = 0.0;
+        }
+        let airborne = s.y < s.floor_y - 0.5 || s.vy < 0.0;
+
+        match s.state {
+            AnimState::Drop => {
+                s.wheel_blend = (s.wheel_blend - dt * 4.0).max(0.0);
+                if !airborne && s.anim_t > 0.9 {
+                    s.finish_trick();
+                    s.cooldown = s.cooldown.max(6.0);
+                }
+                // safety: never get stuck
+                if s.anim_t > 6.0 {
+                    s.y = s.floor_y;
+                    s.vy = 0.0;
+                    s.finish_trick();
+                }
+            }
+            AnimState::WheelWindup => {
+                s.wheel_blend = (s.wheel_blend + dt * 2.2).min(1.0);
+                s.wheel_angle = (s.wheel_angle + (s.facing as f64) * 260.0 * dt * s.anim_t) % 360.0;
+                if s.anim_t >= s.anim_dur {
+                    s.state = AnimState::WheelRoll;
+                    s.anim_t = 0.0;
+                    s.landing_squash = 0.0;
+                }
+            }
+            AnimState::WheelRoll => {
+                s.wheel_blend = (s.wheel_blend + dt * 4.5).min(1.0);
+                let speed = 330.0 * (0.45 + 0.55 * s.wheel_blend);
+                s.wheel_angle = (s.wheel_angle + (s.facing as f64) * speed * dt * 1.45) % 360.0;
+                let tx = s.target_x.unwrap_or(s.x).clamp(s.min_x, s.max_x);
+                let dx = tx - s.x;
+                if dx.abs() <= speed * dt + 2.0 || s.anim_t > 5.0 {
+                    s.x = tx;
+                    s.target_x = None;
+                    s.state = AnimState::WheelBrake;
+                    s.anim_t = 0.0;
+                    s.anim_dur = 0.6;
+                    s.landing_squash = 0.6;
+                } else {
+                    s.facing = if dx >= 0.0 { 1 } else { -1 };
+                    s.x += dx.signum() * speed * dt;
+                }
+            }
+            AnimState::WheelBrake => {
+                s.wheel_blend = (s.wheel_blend - dt * 5.0).max(0.0);
+                if s.anim_t >= s.anim_dur {
+                    s.wheel_blend = 0.0;
+                    s.finish_trick();
+                }
+            }
+            AnimState::Walk => {
+                s.wheel_blend = (s.wheel_blend - dt * 4.5).max(0.0);
+                let speed = 72.0;
+                s.walk_cycle += dt * 5.6;
+                let tx = s.target_x.unwrap_or(s.x);
+                let dx = tx - s.x;
+                if s.target_x.is_none() || dx.abs() <= speed * dt + 1.5 {
+                    s.x = tx;
+                    s.target_x = None;
+                    s.state = AnimState::Idle;
+                    s.state_timer = 1.2 + rand::thread_rng().gen_range(0.0..1.8);
+                } else {
+                    s.facing = if dx >= 0.0 { 1 } else { -1 };
+                    s.x += dx.signum() * speed * dt;
+                }
+            }
+            AnimState::Moonwalk => {
+                s.wheel_blend = (s.wheel_blend - dt * 4.5).max(0.0);
+                if let Some(tx) = s.target_x {
+                    let dx = tx - s.x;
+                    let speed = 52.0;
+                    if dx.abs() <= speed * dt + 1.0 {
+                        s.x = tx;
+                        s.target_x = None;
+                    } else {
+                        s.x += dx.signum() * speed * dt;
+                    }
+                }
+                if s.anim_t >= s.anim_dur {
+                    s.finish_trick();
+                }
+            }
+            AnimState::Levitate | AnimState::Scan | AnimState::Pushups | AnimState::Domino | AnimState::VictoryHop => {
+                s.wheel_blend = (s.wheel_blend - dt * 4.5).max(0.0);
+                if s.state == AnimState::VictoryHop {
+                    // tiny squash between hops
+                    let p = (s.anim_t / s.anim_dur * 3.0).fract();
+                    if p < 0.08 && s.anim_t > 0.2 {
+                        s.landing_squash = s.landing_squash.max(0.35);
+                    }
+                }
+                if s.anim_t >= s.anim_dur {
+                    if s.state == AnimState::Levitate || s.state == AnimState::VictoryHop {
+                        s.landing_squash = 0.7;
+                    }
+                    s.finish_trick();
+                }
+            }
+            AnimState::Idle | AnimState::Wave => {
+                s.wheel_blend = (s.wheel_blend - dt * 4.0).max(0.0);
+                s.state_timer -= dt;
+                if s.state_timer <= 0.0 {
+                    let mut rng = rand::thread_rng();
+                    if s.cooldown <= 0.0 && rng.gen_bool(0.34) {
+                        s.pick_autonomous_trick();
+                        s.clamp_x();
+                        return;
+                    }
+                    let r: f64 = rng.gen();
+                    if r < 0.68 {
+                        let span = ((s.max_x - s.min_x) * 0.25).clamp(110.0, 320.0);
+                        let dir = if s.x < s.min_x + 140.0 {
+                            1.0
+                        } else if s.x > s.max_x - 140.0 {
+                            -1.0
+                        } else if rng.gen_bool(0.5) {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        let tx = (s.x + dir * (80.0 + rng.gen_range(0.0..span))).clamp(s.min_x, s.max_x);
+                        s.target_x = Some(tx);
+                        s.facing = if tx >= s.x { 1 } else { -1 };
+                        s.state = AnimState::Walk;
+                        s.state_timer = 4.5;
+                    } else if r < 0.84 {
+                        s.state = AnimState::Wave;
+                        s.target_x = None;
+                        s.state_timer = 2.0;
+                    } else {
+                        s.state = AnimState::Idle;
+                        s.target_x = None;
+                        s.state_timer = 1.2 + rng.gen_range(0.0..1.4);
+                    }
+                }
+            }
+            AnimState::Held => {}
+        }
+        s.clamp_x();
+        if !s.y.is_finite() { s.y = s.floor_y; s.vy = 0.0; }
+    }
+
+    /// Runs the native modal caption-drag loop on a helper thread so the window
+    /// procedure stays responsive (frames keep animating while Barycenter is carried).
+    unsafe fn begin_drag(hwnd: isize, shared: &Arc<Mutex<Shared>>) {
+        {
+            let mut s = shared.lock().unwrap();
+            if s.dragging { return; }
+            s.on_drag_start();
+        }
+        let sh = shared.clone();
+        std::thread::spawn(move || {
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            // Modal loop returned: either the button was released, or (defensively)
+            // wait until it is physically up.
+            for _ in 0..400 {
+                if GetAsyncKeyState(VK_LBUTTON) >= 0 { break; }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            let mut rc = [0i32; 4];
+            let ok = GetWindowRect(hwnd, &mut rc) != 0;
+            {
+                let mut s = sh.lock().unwrap();
+                if s.dragging {
+                    if ok {
+                        s.on_drag_end(rc[0] as f64, (rc[1] + HEADROOM) as f64);
+                    } else {
+                        s.dragging = false;
+                        s.state = AnimState::Drop;
+                    }
+                }
+            }
+            PostMessageW(hwnd, WM_APP_DROP, 0, 0);
+        });
+    }
+
+    unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
+        let ptr = GetWindowLongPtrW(hwnd, -21) as *mut WindowCtx;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let ctx = &mut *ptr;
+        match msg {
+            WM_APP_SHOW => {
+                let (px, py) = {
+                    let s = ctx.shared.lock().unwrap();
+                    (s.x.round() as i32, s.y.round() as i32)
+                };
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOPMOST, px, py - HEADROOM, WIN_SIZE, WIN_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                SetTimer(hwnd, TIMER_FRAME, 25, 0);
+                paint_layered(hwnd, ctx);
+                0
+            }
+            WM_APP_HIDE => {
+                KillTimer(hwnd, TIMER_FRAME);
+                KillTimer(hwnd, TIMER_CLICK);
+                ShowWindow(hwnd, SW_HIDE);
+                0
+            }
+            WM_TIMER => {
+                if wp == TIMER_CLICK {
+                    KillTimer(hwnd, TIMER_CLICK);
+                    let vis = ctx.shared.lock().unwrap().visible;
+                    if vis {
+                        PostMessageW(hwnd, WM_APP_CLICK, 0, 0);
+                    }
+                    return 0;
+                }
+                let vis = {
+                    let mut s = ctx.shared.lock().unwrap();
+                    if s.visible {
+                        let hf_on = crate::handsfree::get_status().enabled;
+                        if hf_on != s.listening {
+                            s.listening = hf_on;
+                        }
+                        if s.dragging {
+                            let mut rc = [0i32; 4];
+                            if GetWindowRect(hwnd, &mut rc) != 0 {
+                                s.x = rc[0] as f64;
+                                s.y = (rc[1] as f64 + HEADROOM as f64).min(s.floor_y);
+                            }
+                        }
+                        let mut pt = POINT { x: 0, y: 0 };
+                        if GetCursorPos(&mut pt) != 0 {
+                            update_cursor(&mut s, pt.x as f64, pt.y as f64, DT);
+                        }
+                        step_state(&mut s, DT);
+                    }
+                    s.visible
+                };
+                if vis {
+                    paint_layered(hwnd, ctx);
+                }
+                0
+            }
+            WM_APP_CLICK => {
+                let vis = ctx.shared.lock().unwrap().visible;
+                if vis {
+                    let next = !crate::handsfree::get_status().enabled;
+                    let st = crate::handsfree::set_enabled(&ctx.app, next);
+                    let mut s = ctx.shared.lock().unwrap();
+                    s.listening = st.enabled;
+                    s.say(if st.enabled { "LISTENING ON" } else { "LISTENING OFF" }, 2.0);
+                }
+                paint_layered(hwnd, ctx);
+                0
+            }
+            WM_APP_PINWHEEL => {
+                {
+                    let mut s = ctx.shared.lock().unwrap();
+                    if s.visible && !s.dragging { s.start_pinwheel(); }
+                }
+                0
+            }
+            WM_APP_NEXT => {
+                {
+                    let mut s = ctx.shared.lock().unwrap();
+                    if s.visible && !s.dragging { s.on_click(); }
+                }
+                0
+            }
+            WM_APP_DROP => {
+                paint_layered(hwnd, ctx);
+                0
+            }
+            WM_MOUSEMOVE => {
+                let start_drag = {
+                    let s = ctx.shared.lock().unwrap();
+                    if s.pressed && !s.dragging {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut pt);
+                        (pt.x - s.press_x).abs() + (pt.y - s.press_y).abs() > 6
+                    } else {
+                        false
+                    }
+                };
+                if start_drag {
+                    ctx.shared.lock().unwrap().pressed = false;
+                    ReleaseCapture();
+                    begin_drag(hwnd, &ctx.shared);
+                    return 0;
+                }
+                let need = {
+                    let mut s = ctx.shared.lock().unwrap();
+                    let n = !s.mouse_inside;
+                    s.mouse_inside = true;
+                    n
+                };
+                if need {
+                    let mut tme = TRACKMOUSEEVENT { cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dw_flags: TME_LEAVE, hwnd_track: hwnd, dw_hover_time: 0 };
+                    TrackMouseEvent(&mut tme);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                ctx.shared.lock().unwrap().mouse_inside = false;
+                0
+            }
+            WM_LBUTTONDOWN => {
+                KillTimer(hwnd, TIMER_CLICK);
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                {
+                    let mut s = ctx.shared.lock().unwrap();
+                    s.press_x = pt.x;
+                    s.press_y = pt.y;
+                }
+                {
+                    let mut s = ctx.shared.lock().unwrap();
+                    s.pressed = true;
+                }
+                SetCapture(hwnd);
+                0
+            }
+            WM_LBUTTONUP => {
+                let (was_pressed, drag) = {
+                    let mut s = ctx.shared.lock().unwrap();
+                    let p = s.pressed;
+                    s.pressed = false;
+                    (p, s.dragging)
+                };
+                ReleaseCapture();
+                if was_pressed && !drag {
+                    let dct = GetDoubleClickTime().clamp(150, 900);
+                    SetTimer(hwnd, TIMER_CLICK, dct, 0);
+                }
+                0
+            }
+            WM_LBUTTONDBLCLK => {
+                // Always restores immediately; cancel any pending single-click trick.
+                KillTimer(hwnd, TIMER_CLICK);
+                let app = ctx.app.clone();
+                let st = app.state::<crate::AppState>();
+                let _ = crate::pet::restore_from_pet(&app, &st.pet);
+                0
+            }
+            WM_RBUTTONUP => {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let menu = CreatePopupMenu();
+                AppendMenuW(menu, MF_STRING, 1, wide("Restore Barycenter").as_ptr());
+                AppendMenuW(menu, MF_STRING, 2, wide("Wave Hello").as_ptr());
+                AppendMenuW(menu, MF_STRING, 3, wide("Pinwheel Roll").as_ptr());
+                AppendMenuW(menu, MF_STRING, 5, wide("Do a trick").as_ptr());
+                AppendMenuW(menu, MF_STRING, 4, wide("Quit Barycenter").as_ptr());
+                SetForegroundWindow(hwnd);
+                let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, std::ptr::null());
+                DestroyMenu(menu);
+                match cmd {
+                    1 => {
+                        let app = ctx.app.clone();
+                        let st = app.state::<crate::AppState>();
+                        let _ = crate::pet::restore_from_pet(&app, &st.pet);
+                    }
+                    2 => {
+                        let mut s = ctx.shared.lock().unwrap();
+                        s.start_trick(AnimState::Wave);
+                    }
+                    3 => {
+                        let mut s = ctx.shared.lock().unwrap();
+                        if !s.dragging { s.start_pinwheel(); }
+                    }
+                    5 => {
+                        let mut s = ctx.shared.lock().unwrap();
+                        if !s.dragging { s.on_click(); }
+                    }
+                    4 => {
+                        crate::ALLOW_EXIT.store(true, Ordering::SeqCst);
+                        ctx.app.exit(0);
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_DESTROY => {
+                KillTimer(hwnd, TIMER_FRAME);
+                KillTimer(hwnd, TIMER_CLICK);
+                if ctx.hdc_mem != 0 {
+                    if ctx.old_obj != 0 { SelectObject(ctx.hdc_mem, ctx.old_obj); }
+                    if ctx.hbm != 0 { DeleteObject(ctx.hbm); }
+                    DeleteDC(ctx.hdc_mem);
+                }
+                SetWindowLongPtrW(hwnd, -21, 0);
+                drop(Box::from_raw(ptr));
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn mk() -> Shared {
+            let mut s = Shared::new(1000.0, 500.0, 12.0, 2364.0);
+            s.visible = true;
+            s.cooldown = 0.0;
+            s
+        }
+
+        fn run(s: &mut Shared, secs: f64) {
+            let n = (secs / DT).ceil() as usize;
+            for _ in 0..n {
+                step_state(s, DT);
+                assert!(s.x >= s.min_x - 0.01 && s.x <= s.max_x + 0.01, "x escaped bounds: {} state {:?}", s.x, s.state);
+                assert!(s.y <= s.floor_y + 0.01 && s.y >= s.floor_y - 701.0, "y escaped: {}", s.y);
+                assert!(s.x.is_finite() && s.y.is_finite());
+                let fx = s.fx();
+                assert!((0.0..=1.0).contains(&fx.caption_alpha));
+            }
+        }
+
+        fn settle(s: &mut Shared, max_secs: f64) -> bool {
+            let n = (max_secs / DT) as usize;
+            for _ in 0..n {
+                step_state(s, DT);
+                if matches!(s.state, AnimState::Idle | AnimState::Walk | AnimState::Wave) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        #[test]
+        fn every_trick_completes_and_returns_to_strolling() {
+            let all = [
+                AnimState::WheelRoll, AnimState::Moonwalk, AnimState::Levitate, AnimState::Scan,
+                AnimState::Pushups, AnimState::Domino, AnimState::VictoryHop, AnimState::Wave,
+            ];
+            for start_x in [12.0, 60.0, 1000.0, 2300.0, 2364.0] {
+                for tr in all {
+                    let mut s = mk();
+                    s.x = start_x;
+                    s.start_trick(tr);
+                    assert!(settle(&mut s, 9.0), "trick {:?} from x={} did not finish (state {:?})", tr, start_x, s.state);
+                    assert!(s.wheel_blend <= 1.0 && s.wheel_blend >= 0.0);
+                    run(&mut s, 3.0);
+                }
+            }
+        }
+
+        #[test]
+        fn click_cycles_through_all_tricks() {
+            let mut s = mk();
+            let mut seen = Vec::new();
+            for _ in 0..8 {
+                s.on_click();
+                seen.push(s.state);
+                assert!(settle(&mut s, 9.0));
+            }
+            for tr in [AnimState::Moonwalk, AnimState::Levitate, AnimState::Scan, AnimState::Pushups, AnimState::Domino, AnimState::VictoryHop] {
+                assert!(seen.contains(&tr), "click cycle missing {:?}", tr);
+            }
+            assert!(seen.contains(&AnimState::WheelWindup));
+        }
+
+        #[test]
+        fn pinwheel_sprint_travels_and_brakes() {
+            let mut s = mk();
+            s.x = 400.0;
+            let x0 = s.x;
+            s.start_pinwheel();
+            assert_eq!(s.state, AnimState::WheelWindup);
+            let mut saw_roll = false;
+            let mut saw_brake = false;
+            for _ in 0..400 {
+                step_state(&mut s, DT);
+                saw_roll |= s.state == AnimState::WheelRoll;
+                saw_brake |= s.state == AnimState::WheelBrake;
+                if matches!(s.state, AnimState::Idle) && saw_brake { break; }
+            }
+            assert!(saw_roll && saw_brake);
+            assert!((s.x - x0).abs() > 100.0, "pinwheel should zip across the taskbar");
+            assert_eq!(s.wheel_blend, 0.0);
+        }
+
+        #[test]
+        fn drag_and_drop_falls_back_to_floor_with_caption() {
+            let mut s = mk();
+            s.on_drag_start();
+            assert_eq!(s.state, AnimState::Held);
+            run(&mut s, 1.0);
+            assert_eq!(s.state, AnimState::Held);
+            // dropped from 300px above the taskbar, far to the right of bounds
+            s.on_drag_end(5000.0, 200.0);
+            assert_eq!(s.state, AnimState::Drop);
+            assert!(s.x <= s.max_x);
+            let mut landed = false;
+            for _ in 0..300 {
+                step_state(&mut s, DT);
+                if s.y >= s.floor_y - 0.01 && s.landing_squash > 0.0 { landed = true; }
+                if landed && !s.caption.is_empty() { break; }
+            }
+            assert!(landed);
+            assert!(s.caption == "EASY!" || s.caption == "HUMOR 75%");
+            assert!(settle(&mut s, 8.0));
+            assert!((s.y - s.floor_y).abs() < 0.01);
+        }
+
+        #[test]
+        fn drop_below_floor_is_clamped() {
+            let mut s = mk();
+            s.on_drag_start();
+            s.on_drag_end(-900.0, 900.0);
+            assert_eq!(s.x, s.min_x);
+            assert_eq!(s.y, s.floor_y);
+            assert!(settle(&mut s, 6.0));
+        }
+
+        #[test]
+        fn long_autonomous_run_stays_in_bounds_and_does_tricks() {
+            let mut s = mk();
+            s.min_x = 12.0;
+            s.max_x = 900.0;
+            s.x = 300.0;
+            let mut tricks = std::collections::HashSet::new();
+            for _ in 0..(40 * 60 * 5) {
+                step_state(&mut s, DT);
+                if Shared::is_trick(s.state) {
+                    tricks.insert(format!("{:?}", s.state));
+                }
+                assert!(s.x >= s.min_x && s.x <= s.max_x);
+                assert!(s.state_timer < 10.0);
+            }
+            assert!(tricks.len() >= 3, "expected several distinct tricks, got {:?}", tricks);
+        }
+
+        #[test]
+        fn cursor_curiosity_leans_and_waves_with_cooldown() {
+            let mut s = mk();
+            s.state = AnimState::Idle;
+            s.state_timer = 100.0;
+            let pcx = s.x + 92.0;
+            for _ in 0..40 {
+                let cy = s.y + 100.0;
+                update_cursor(&mut s, pcx + 80.0, cy, DT);
+            }
+            assert!(s.lean > 0.5, "should lean toward cursor on the right, lean={}", s.lean);
+            assert_eq!(s.state, AnimState::Wave);
+            // far away: relax
+            s.state = AnimState::Idle;
+            for _ in 0..80 {
+                let cy = s.y + 100.0;
+                update_cursor(&mut s, pcx + 900.0, cy, DT);
+            }
+            assert!(s.lean.abs() < 0.05);
+        }
+
+        #[test]
+        fn captions_fade_in_and_out() {
+            let mut s = mk();
+            assert_eq!(s.caption_alpha(), 0.0);
+            s.say("EASY!", 2.0);
+            s.caption_t = 1.0;
+            assert!(s.caption_alpha() > 0.9);
+            s.caption_t = 1.95;
+            assert!(s.caption_alpha() < 0.2);
+            s.caption_t = 2.5;
+            step_state(&mut s, DT);
+            assert!(s.caption.is_empty());
+        }
+
+        #[test]
+        fn renderer_draws_every_state_without_panic() {
+            let mut pm = tiny_skia::Pixmap::new(184, 184).unwrap();
+            let states = [
+                AnimState::Idle, AnimState::Walk, AnimState::Wave, AnimState::WheelRoll, AnimState::WheelWindup,
+                AnimState::WheelBrake, AnimState::Moonwalk, AnimState::Levitate, AnimState::Scan, AnimState::Pushups,
+                AnimState::Domino, AnimState::VictoryHop, AnimState::Held, AnimState::Drop,
+            ];
+            for st in states {
+                for i in 0..40 {
+                    let fx = FrameFx { anim_t: i as f64 * 0.1, anim_dur: 3.0, lean: 0.5, air: 20.0, caption: "SYSTEMS NOMINAL".to_string(), caption_alpha: 1.0, listening: true };
+                    render_barycenter_frame(&mut pm, i as f64 * 0.1, st, if i % 2 == 0 { 1 } else { -1 }, i as f64 * 0.3, i as f64 * 9.0, if st == AnimState::WheelRoll { 1.0 } else { 0.0 }, 0.3, &fx);
+                }
+            }
+            let opaque = pm.pixels().iter().filter(|p| p.alpha() > 0).count();
+            assert!(opaque > 500);
+        }
+
+        #[test]
+        fn glyph_font_covers_caption_characters() {
+            for m in SCAN_MSGS.iter().chain(["ONLINE", "ZERO-G", "HELLO", "HEY!", "EASY!", "HEY", "LISTENING ON", "LISTENING OFF"].iter()) {
+                for c in m.chars() {
+                    if c != ' ' {
+                        assert!(glyph(c) != [0; 5], "missing glyph {:?}", c);
+                    }
+                }
+            }
+        }
+
+    }
+}

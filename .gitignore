@@ -1,0 +1,26 @@
+# Build artifacts
+/src-tauri/target/
+/target/
+/dist/
+/node_modules/
+
+# Local runtime data and secrets
+/data/
+**/secrets.json
+**/llm_config.json
+**/integrations.json
+**/memory.json
+**/jobs.json
+**/*.log
+**/*.prev.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Source archives
+*.zip
+uploads/

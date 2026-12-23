@@ -1,0 +1,723 @@
+(() => {
+  const invoke = (cmd, args = {}) => {
+    if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === "function") {
+      return window.__TAURI__.core.invoke(cmd, args);
+    }
+    return Promise.resolve(null);
+  };
+
+  const canvas = document.getElementById("pet-canvas");
+  const ctx = canvas.getContext("2d");
+  const menu = document.getElementById("ctx-menu");
+  const mStay = document.getElementById("m-stay");
+  const mMute = document.getElementById("m-mute");
+
+  // Supersampled HiDPI backing store (2x devicePixelRatio for razor-sharp brushed titanium edges)
+  const LOGICAL_W = 184;
+  const LOGICAL_H = 210;
+  const SS = Math.min(3, Math.max(2, (window.devicePixelRatio || 1) * 2));
+  canvas.width = Math.round(LOGICAL_W * SS);
+  canvas.height = Math.round(LOGICAL_H * SS);
+
+  // Procedural brushed stainless-steel micro-grain pattern (pure CPU, 0% GPU)
+  const grainCanvas = document.createElement("canvas");
+  grainCanvas.width = 96;
+  grainCanvas.height = 96;
+  const gctx = grainCanvas.getContext("2d");
+  for (let y = 0; y < 96; y++) {
+    const v = Math.sin(y * 1.7) * 0.5 + Math.cos(y * 3.1) * 0.5;
+    const alpha = Math.abs(v) * 0.055;
+    gctx.fillStyle = v > 0
+      ? "rgba(255,255,255," + alpha.toFixed(3) + ")"
+      : "rgba(10,16,24," + alpha.toFixed(3) + ")";
+    gctx.fillRect(0, y, 96, 1);
+  }
+  const brushedPattern = ctx.createPattern(grainCanvas, "repeat");
+
+  // 3D Vector helpers (1:1 port of Pet-wheel-final.cs Vec3)
+  const vAdd = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const vSub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const vScale = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+  const vDot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const vCross = (a, b) => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+  const vNorm = (a) => {
+    const l = Math.hypot(a[0], a[1], a[2]);
+    return l > 1e-8 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 1];
+  };
+  const rotX = (p, r) => { const c = Math.cos(r), s = Math.sin(r); return [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c]; };
+  const rotY = (p, r) => { const c = Math.cos(r), s = Math.sin(r); return [p[0] * c + p[2] * s, p[1], -p[0] * s + p[2] * c]; };
+  const rotZ = (p, r) => { const c = Math.cos(r), s = Math.sin(r); return [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]]; };
+
+  const KeyLight = vNorm([-0.42, 0.58, 0.70]);
+  const RimLight = vNorm([0.65, 0.25, 0.35]);
+  const ViewDir = [0, 0, 1];
+  const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+
+  const mapUV = (p0, p1, p2, p3, u, v) => {
+    const tx = p0[0] + (p1[0] - p0[0]) * u;
+    const ty = p0[1] + (p1[1] - p0[1]) * u;
+    const bx = p3[0] + (p2[0] - p3[0]) * u;
+    const by = p3[1] + (p2[1] - p3[1]) * u;
+    return [tx + (bx - tx) * v, ty + (by - ty) * v];
+  };
+
+  function drawQuad(p0, p1, p2, p3, fillStyle, strokeStyle, lineWidth) {
+    ctx.beginPath();
+    ctx.moveTo(p0[0], p0[1]);
+    ctx.lineTo(p1[0], p1[1]);
+    ctx.lineTo(p2[0], p2[1]);
+    ctx.lineTo(p3[0], p3[1]);
+    ctx.closePath();
+    if (fillStyle) { ctx.fillStyle = fillStyle; ctx.fill(); }
+    if (strokeStyle) { ctx.strokeStyle = strokeStyle; ctx.lineWidth = lineWidth || 1; ctx.stroke(); }
+  }
+
+  // Exact Pet.cs State Machine: Idle (default!) -> Walk / Wave / occasional WheelRoll -> Idle
+  const State = {
+    IDLE: "Idle", WALK: "Walk", WAVE: "Wave", WHEEL: "WheelRoll",
+    MOONWALK: "Moonwalk", LEVITATE: "Levitate", SCAN: "Scan",
+    PUSHUPS: "Pushups", DOMINO: "Domino", HOP: "VictoryHop"
+  };
+  const CLICK_CYCLE = [State.WHEEL, State.MOONWALK, State.LEVITATE, State.SCAN, State.PUSHUPS, State.DOMINO, State.HOP, State.WAVE];
+  let animState = State.IDLE;
+  let facing = 1;
+  let phase = 0;
+  let walkCycle = 0;
+  let wheelAngle = 0;
+  let wheelBlend = 0;
+  let landingSquash = 0;
+  let stateTimer = 4.0;
+  let targetX = null;
+  let posX = 1200;
+  let floorY = 840;
+  let minX = 20;
+  let maxX = 1680;
+  let lastFrame = performance.now();
+  let lastPosPush = 0;
+  let clickCycle = 0;
+  let hoverArmed = true;
+  let pointerDown = null;
+  let dragged = false;
+  let caption = "";
+  let listeningOn = true;
+  let clickTimer = 0;
+  let captionTimer = 0;
+
+  async function refreshBounds(syncPos = false) {
+    try {
+      const b = await invoke("get_pet_bounds");
+      if (b) {
+        minX = b.min_x;
+        maxX = b.max_x;
+        floorY = b.floor_y;
+        if (syncPos || posX < minX || posX > maxX) {
+          posX = Math.max(minX, Math.min(maxX, b.cur_x || (maxX - 80)));
+        }
+        mStay.textContent = "Stay on Monitor: " + (b.stay_on_monitor ? "On" : "Off");
+        mMute.textContent = "Mute Voice: " + (b.muted ? "On" : "Off");
+      }
+    } catch (_) {}
+  }
+
+  function startTrick(st) {
+    animState = st;
+    targetX = null;
+    if (st === State.WHEEL) {
+      const delta = (Math.random() < 0.5 ? -1 : 1) * (220 + Math.random() * 240);
+      targetX = Math.max(minX + 16, Math.min(maxX - 16, posX + delta));
+      facing = targetX >= posX ? 1 : -1;
+      stateTimer = 2.5;
+      caption = "ONLINE";
+    } else if (st === State.MOONWALK) {
+      const dir = posX > (minX + maxX) * 0.5 ? -1 : 1;
+      facing = -dir;
+      targetX = Math.max(minX + 12, Math.min(maxX - 12, posX + dir * 150));
+      stateTimer = 3.0;
+      caption = "ONLINE";
+    } else if (st === State.LEVITATE) {
+      stateTimer = 3.4;
+      caption = "ZERO-G";
+    } else if (st === State.SCAN) {
+      stateTimer = 3.8;
+      caption = "SYSTEMS NOMINAL";
+    } else if (st === State.PUSHUPS) {
+      stateTimer = 3.4;
+      caption = "HUMOR 75%";
+    } else if (st === State.DOMINO) {
+      stateTimer = 3.0;
+      caption = (window.__BARYCENTER_ASSISTANT_NAME || "Barycenter").toUpperCase();
+    } else if (st === State.HOP) {
+      stateTimer = 1.9;
+      caption = "LET'S GO";
+    } else if (st === State.WAVE) {
+      stateTimer = 2.4;
+      caption = "HELLO";
+    }
+  }
+
+  function pickNextBehavior() {
+    const r = Math.random();
+    if (r < 0.34) {
+      startTrick(CLICK_CYCLE[Math.floor(Math.random() * CLICK_CYCLE.length)]);
+    } else if (r < 0.72) {
+      const span = Math.min(280, Math.max(90, (maxX - minX) * 0.25));
+      const delta = (Math.random() < 0.5 ? -1 : 1) * (60 + Math.random() * span);
+      targetX = Math.max(minX + 12, Math.min(maxX - 12, posX + delta));
+      facing = targetX >= posX ? 1 : -1;
+      animState = State.WALK;
+      stateTimer = 4.0;
+      caption = "";
+    } else if (r < 0.88) {
+      animState = State.IDLE;
+      targetX = null;
+      stateTimer = 3.2 + Math.random() * 4.5;
+      caption = "";
+    } else {
+      startTrick(State.WAVE);
+    }
+  }
+
+  // Exact Pet-wheel-final.cs Paint3D
+  function paint3D(t) {
+    const slabPitch = [0, 0, 0, 0];
+    const slabLift = [0, 0, 0, 0];
+    const slabRoll = [0, 0, 0, 0];
+    let bodyYawDeg = facing * 20.0 + Math.sin(t * 0.7) * 3.0;
+    let bodyPitchDeg = -6.5 + Math.cos(t * 0.5) * 1.2;
+    let bodyRollDeg = Math.sin(t * 0.6) * 0.8;
+    let bodyLift = Math.sin(t * 1.8) * 0.5;
+
+    if (animState === State.WALK) {
+      const s = Math.sin(walkCycle);
+      const c = Math.cos(walkCycle);
+      const outerPitch = 0.34 * s + 0.06 * facing;
+      const innerPitch = -0.28 * s - 0.04 * facing;
+      const stepArc = Math.max(0, Math.sin(walkCycle * 2.0));
+      slabPitch[0] = outerPitch;
+      slabPitch[3] = outerPitch * 0.96;
+      slabPitch[1] = innerPitch;
+      slabPitch[2] = innerPitch;
+      slabLift[1] = 4.2 * stepArc;
+      slabLift[2] = 4.2 * stepArc;
+      bodyLift = 2.6 * Math.abs(s);
+      bodyPitchDeg += -4.5 * Math.abs(c);
+      bodyYawDeg = facing * 27.0;
+      bodyRollDeg = facing * (-3.2 + 1.8 * c);
+    } else if (animState === State.WAVE) {
+      const w = Math.sin(t * 10.5);
+      bodyYawDeg = facing * 10.0 + w * 4.0;
+      bodyPitchDeg = -4.0;
+      slabRoll[0] = 0.16 + 0.06 * w;
+      slabRoll[3] = -0.14 - 0.04 * w;
+      slabPitch[0] = -0.14 * Math.abs(w);
+    } else if (animState === State.MOONWALK) {
+      const s = Math.sin(walkCycle);
+      slabPitch[0] = -0.22 * s;
+      slabPitch[3] = -0.20 * s;
+      bodyLift = 1.8 * Math.abs(s);
+      bodyYawDeg = facing * 18.0;
+    } else if (animState === State.LEVITATE) {
+      bodyLift = 10.0 + Math.sin(t * 3.2) * 3.0;
+      bodyPitchDeg = -2.0;
+    } else if (animState === State.SCAN) {
+      bodyYawDeg = facing * 8.0 + Math.sin(t * 2.4) * 16.0;
+    } else if (animState === State.PUSHUPS) {
+      const p = Math.abs(Math.sin(t * 5.0));
+      bodyLift = -6.0 * p;
+      landingSquash = 0.35 * p;
+    } else if (animState === State.DOMINO) {
+      bodyRollDeg = Math.sin(t * 4.0) * 18.0;
+    } else if (animState === State.HOP) {
+      bodyLift = Math.abs(Math.sin(t * 8.0)) * 14.0;
+    }
+
+    const scaleY = 1.0 - 0.07 * landingSquash;
+    const scaleX = 1.0 + 0.04 * landingSquash;
+    bodyLift -= 4.0 * landingSquash;
+
+    if (wheelBlend > 0.02) {
+      bodyYawDeg = bodyYawDeg * (1.0 - wheelBlend) + facing * 55.0 * wheelBlend;
+      bodyPitchDeg = bodyPitchDeg * (1.0 - wheelBlend) + (-3.0) * wheelBlend;
+      bodyRollDeg = bodyRollDeg * (1.0 - wheelBlend);
+    }
+
+    const bodyYaw = (bodyYawDeg * Math.PI) / 180;
+    const bodyPitch = (bodyPitchDeg * Math.PI) / 180;
+    const bodyRoll = (bodyRollDeg * Math.PI) / 180;
+
+    const cx = LOGICAL_W * 0.5;
+    const focal = 470.0;
+    const camZ = 375.0;
+    const baseCy = 92.0;
+    const feetY = 160.0;
+
+    const sw = 15.6, sh = 108.0, sd = 20.5, gap = 1.55;
+    const slabX = [-1.5 * (sw + gap), -0.5 * (sw + gap), 0.5 * (sw + gap), 1.5 * (sw + gap)];
+
+    const transformBody = (p) => {
+      let q = rotZ(p, bodyRoll);
+      q = rotX(q, bodyPitch);
+      q = rotY(q, bodyYaw);
+      return [q[0], q[1] + bodyLift, q[2]];
+    };
+    const project = (p) => {
+      const dz = camZ - p[2];
+      const sc = focal / Math.max(40, dz);
+      return [cx + p[0] * sc, baseCy - p[1] * sc];
+    };
+
+    const faces = [];
+    let minFootX = 999, maxFootX = -999;
+    const wheelRad = (wheelAngle * Math.PI) / 180;
+    const stagger = [0, 90, 45, 135];
+
+    const quadIdx = [
+      [0, 1, 2, 3],
+      [5, 4, 7, 6],
+      [4, 0, 3, 7],
+      [1, 5, 6, 2],
+      [4, 5, 1, 0],
+      [3, 2, 6, 7],
+    ];
+
+    for (let sIdx = 0; sIdx < 4; sIdx++) {
+      const hw = sw * 0.5, hh = sh * 0.5, hd = sd * 0.5;
+      const verts = [
+        [-hw,  hh,  hd], [ hw,  hh,  hd], [ hw, -hh,  hd], [-hw, -hh,  hd],
+        [-hw,  hh, -hd], [ hw,  hh, -hd], [ hw, -hh, -hd], [-hw, -hh, -hd],
+      ];
+      const tv = new Array(8), pv = new Array(8);
+      const xBase = slabX[sIdx];
+
+      for (let k = 0; k < 8; k++) {
+        let p = [verts[k][0] * scaleX, verts[k][1] * scaleY, verts[k][2]];
+        let ps = rotZ(rotX(p, slabPitch[sIdx]), slabRoll[sIdx]);
+        ps = [ps[0] + xBase, ps[1] + slabLift[sIdx], ps[2]];
+        if (wheelBlend > 0.001) {
+          const pitchW = wheelRad + (stagger[sIdx] * Math.PI) / 180;
+          let pw = rotX(p, pitchW);
+          pw = [pw[0] + xBase * 1.85, pw[1] + 7.0, pw[2]];
+          p = [
+            ps[0] + (pw[0] - ps[0]) * wheelBlend,
+            ps[1] + (pw[1] - ps[1]) * wheelBlend,
+            ps[2] + (pw[2] - ps[2]) * wheelBlend,
+          ];
+        } else {
+          p = ps;
+        }
+        tv[k] = transformBody(p);
+        pv[k] = project(tv[k]);
+        if (pv[k][1] > feetY - 26) {
+          if (pv[k][0] < minFootX) minFootX = pv[k][0];
+          if (pv[k][0] > maxFootX) maxFootX = pv[k][0];
+        }
+      }
+
+      for (let f = 0; f < 6; f++) {
+        const [i0, i1, i2, i3] = quadIdx[f];
+        const n = vNorm(vCross(vSub(tv[i3], tv[i0]), vSub(tv[i1], tv[i0])));
+        const center = vScale(vAdd(vAdd(tv[i0], tv[i1]), vAdd(tv[i2], tv[i3])), 0.25);
+        const toCam = vNorm(vSub([0, 0, camZ], center));
+        if (vDot(n, toCam) <= 0.01) continue;
+
+        let ao = 1.0;
+        if (wheelBlend < 0.1) {
+          if (f === 2 && sIdx > 0) ao = 0.56;
+          if (f === 3 && sIdx < 3) ao = 0.56;
+        }
+        faces.push({ p0: pv[i0], p1: pv[i1], p2: pv[i2], p3: pv[i3], avgZ: center[2], n, sIdx, kind: f, ao });
+      }
+    }
+
+    // Recessed dark gunmetal central rotary axle
+    const axW = 28.0 + 9.0 * wheelBlend, axH = 5.2, axD = 5.2;
+    const apv = [[-axW, axH, axD], [axW, axH, axD], [axW, -axH, axD], [-axW, -axH, axD]].map((v) => project(transformBody(v)));
+    faces.push({ p0: apv[0], p1: apv[1], p2: apv[2], p3: apv[3], avgZ: -6.0, n: [0, 0, 1], sIdx: -1, kind: 6, ao: 1.0 });
+
+    ctx.save();
+    ctx.setTransform(SS, 0, 0, SS, 0, 0);
+    ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+    if (listeningOn) {
+      const pulse = 0.55 + 0.45 * Math.abs(Math.sin(t * 3.4));
+      const glow = ctx.createRadialGradient(LOGICAL_W * 0.5, 118, 8, LOGICAL_W * 0.5, 118, 78);
+      glow.addColorStop(0, "rgba(70,230,245," + (0.28 * pulse).toFixed(3) + ")");
+      glow.addColorStop(1, "rgba(40,210,230,0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(LOGICAL_W * 0.5, 118, 78, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Multi-layer contact shadow flush on taskbar
+    const sxCenter = minFootX < maxFootX ? (minFootX + maxFootX) * 0.5 : cx;
+    const sxRadius = minFootX < maxFootX ? Math.max(30, (maxFootX - minFootX) * 0.56 + 10) : 38;
+    const shadowY = feetY + 1.5;
+
+    const outerGrad = ctx.createRadialGradient(sxCenter, shadowY, 2, sxCenter, shadowY, sxRadius * 1.18);
+    outerGrad.addColorStop(0, "rgba(6,10,16,0.36)");
+    outerGrad.addColorStop(1, "rgba(6,10,16,0)");
+    ctx.save();
+    ctx.translate(sxCenter, shadowY);
+    ctx.scale(1, 0.16);
+    ctx.fillStyle = outerGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, sxRadius * 1.18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    const innerGrad = ctx.createRadialGradient(sxCenter, shadowY - 0.8, 1, sxCenter, shadowY - 0.8, sxRadius * 0.82);
+    innerGrad.addColorStop(0, "rgba(4,7,12,0.58)");
+    innerGrad.addColorStop(1, "rgba(4,7,12,0)");
+    ctx.save();
+    ctx.translate(sxCenter, shadowY - 0.8);
+    ctx.scale(1, 0.10);
+    ctx.fillStyle = innerGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, sxRadius * 0.82, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    faces.sort((a, b) => a.avgZ - b.avgZ);
+
+    for (const fc of faces) {
+      if (fc.kind === 6) {
+        drawQuad(fc.p0, fc.p1, fc.p2, fc.p3, "#161D24", "#36424C", 0.7);
+        continue;
+      }
+
+      const ndl1 = Math.max(0, vDot(fc.n, KeyLight));
+      const ndl2 = Math.max(0, vDot(fc.n, RimLight));
+      const halfVec = vNorm(vAdd(KeyLight, ViewDir));
+      const spec = Math.pow(Math.max(0, vDot(fc.n, halfVec)), 26.0);
+
+      const slabTone = (fc.sIdx === 0 || fc.sIdx === 3) ? 0.90 : 1.00;
+      const lit = (0.30 + 0.58 * ndl1 + 0.22 * ndl2) * fc.ao * slabTone;
+      const hi = Math.min(1.22, lit + 0.34 * spec + 0.10);
+      const lo = Math.max(0.14, lit * 0.72);
+
+      const topCol = "rgb(" + clampByte(hi * 204) + "," + clampByte(hi * 212) + "," + clampByte(hi * 220) + ")";
+      const midCol = "rgb(" + clampByte(lit * 188) + "," + clampByte(lit * 197) + "," + clampByte(lit * 206) + ")";
+      const botCol = "rgb(" + clampByte(lo * 176) + "," + clampByte(lo * 186) + "," + clampByte(lo * 196) + ")";
+
+      const grad = ctx.createLinearGradient(fc.p0[0], fc.p0[1], fc.p2[0], fc.p2[1]);
+      grad.addColorStop(0.0, topCol);
+      grad.addColorStop(0.45, midCol);
+      grad.addColorStop(0.62, topCol);
+      grad.addColorStop(1.0, botCol);
+      drawQuad(fc.p0, fc.p1, fc.p2, fc.p3, grad, null, 0);
+
+      if (brushedPattern) {
+        drawQuad(fc.p0, fc.p1, fc.p2, fc.p3, brushedPattern, null, 0);
+      }
+
+      const specEdgeA = (clampByte(115 + 125 * ndl1 + 70 * spec) / 255).toFixed(2);
+      ctx.strokeStyle = "rgba(236,245,252," + specEdgeA + ")";
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.moveTo(fc.p3[0], fc.p3[1]);
+      ctx.lineTo(fc.p0[0], fc.p0[1]);
+      ctx.lineTo(fc.p1[0], fc.p1[1]);
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(18,24,30,0.82)";
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.moveTo(fc.p1[0], fc.p1[1]);
+      ctx.lineTo(fc.p2[0], fc.p2[1]);
+      ctx.lineTo(fc.p3[0], fc.p3[1]);
+      ctx.stroke();
+
+      if (fc.kind === 0 || fc.kind === 2 || fc.kind === 3) {
+        for (const v of [0.43, 0.64, 0.83]) {
+          const a = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.03, v);
+          const b = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.97, v);
+          ctx.strokeStyle = "rgba(20,26,32,0.68)";
+          ctx.lineWidth = 0.9;
+          ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+
+          const ah = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.03, v + 0.009);
+          const bh = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.97, v + 0.009);
+          ctx.strokeStyle = "rgba(235,244,252,0.34)";
+          ctx.lineWidth = 0.65;
+          ctx.beginPath(); ctx.moveTo(ah[0], ah[1]); ctx.lineTo(bh[0], bh[1]); ctx.stroke();
+        }
+      }
+
+      if (fc.kind === 0) {
+        if (fc.sIdx === 0) {
+          const tp = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.50, 0.16);
+          ctx.save();
+          ctx.fillStyle = "rgba(24,30,38,0.86)";
+          ctx.font = "700 6.2px 'Segoe UI', sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("BARYCENTER", tp[0], tp[1]);
+          ctx.restore();
+          for (let row = 0; row < 3; row++) {
+            for (let col = 0; col < 3; col++) {
+              if ((row + col) % 2 === 0 || row === 0) {
+                const dp = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.28 + col * 0.22, 0.24 + row * 0.032);
+                ctx.fillStyle = "rgba(22,28,36,0.72)";
+                ctx.beginPath(); ctx.arc(dp[0], dp[1], 0.85, 0, Math.PI * 2); ctx.fill();
+              }
+            }
+          }
+          for (let k = 0; k < 3; k++) {
+            const v = 0.885 + k * 0.028;
+            const a = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.18, v);
+            const b = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.82, v);
+            ctx.strokeStyle = "rgba(20,26,32,0.70)";
+            ctx.lineWidth = 0.9;
+            ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+          }
+        } else if (fc.sIdx === 1 || fc.sIdx === 2) {
+          const s0 = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.13, 0.10);
+          const s1 = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.87, 0.10);
+          const s2 = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.87, 0.37);
+          const s3 = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.13, 0.37);
+          drawQuad(s0, s1, s2, s3, "#0A1018", "#3B4A5A", 0.75);
+
+          if (fc.sIdx === 1) {
+            const widths = [0.76, 0.54, 0.68, 0.42];
+            widths.forEach((w, idx) => {
+              const vv = 0.18 + idx * 0.15;
+              const pulse = 0.72 + 0.25 * Math.sin(t * 2.2 + idx * 1.1);
+              const a = mapUV(s0, s1, s2, s3, 0.14, vv);
+              const b = mapUV(s0, s1, s2, s3, 0.14 + w * 0.72, vv);
+              ctx.strokeStyle = "rgba(116,226,238," + pulse.toFixed(2) + ")";
+              ctx.lineWidth = 1.15;
+              ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+            });
+            const led = mapUV(s0, s1, s2, s3, 0.32, 0.82);
+            const ledGrad = ctx.createRadialGradient(led[0], led[1], 0.3, led[0], led[1], 4.5);
+            ledGrad.addColorStop(0, "rgba(255,184,76,0.95)");
+            ledGrad.addColorStop(1, "rgba(255,184,76,0)");
+            ctx.fillStyle = ledGrad;
+            ctx.beginPath(); ctx.arc(led[0], led[1], 4.5, 0, Math.PI * 2); ctx.fill();
+            ctx.fillStyle = "#FFBE55";
+            ctx.beginPath(); ctx.arc(led[0], led[1], 1.35, 0, Math.PI * 2); ctx.fill();
+          } else {
+            if (animState === State.WAVE) {
+              for (let k = 0; k < 4; k++) {
+                const barH = 0.22 + 0.56 * Math.abs(Math.sin(t * 6.0 + k * 0.95));
+                const u0 = 0.12 + k * 0.21, u1 = u0 + 0.14;
+                const e0 = mapUV(s0, s1, s2, s3, u0, 0.88 - barH);
+                const e1 = mapUV(s0, s1, s2, s3, u1, 0.88 - barH);
+                const e2 = mapUV(s0, s1, s2, s3, u1, 0.88);
+                const e3 = mapUV(s0, s1, s2, s3, u0, 0.88);
+                drawQuad(e0, e1, e2, e3, k % 2 === 0 ? "#52E8C8" : "#78DAFA", null, 0);
+              }
+            } else {
+              const aTop = mapUV(s0, s1, s2, s3, 0.14, 0.20);
+              const bTop = mapUV(s0, s1, s2, s3, 0.86, 0.20);
+              ctx.strokeStyle = "#E6B468";
+              ctx.lineWidth = 1.2;
+              ctx.beginPath(); ctx.moveTo(aTop[0], aTop[1]); ctx.lineTo(bTop[0], bTop[1]); ctx.stroke();
+              [0.40, 0.56, 0.72].forEach((vv, idx) => {
+                const a = mapUV(s0, s1, s2, s3, 0.14, vv);
+                const b = mapUV(s0, s1, s2, s3, 0.14 + (0.62 - idx * 0.12), vv);
+                ctx.strokeStyle = "rgba(116,216,236,0.75)";
+                ctx.lineWidth = 1.05;
+                ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+              });
+            }
+          }
+        } else if (fc.sIdx === 3) {
+          for (let k = 0; k < 3; k++) {
+            const v = 0.885 + k * 0.028;
+            const a = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.18, v);
+            const b = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.82, v);
+            ctx.strokeStyle = "rgba(20,26,32,0.70)";
+            ctx.lineWidth = 0.9;
+            ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+          }
+        }
+      }
+    }
+    const shown = caption || (listeningOn ? "LISTENING" : "");
+    if (shown) {
+      ctx.fillStyle = listeningOn ? "rgba(120, 240, 250, 0.95)" : "rgba(180, 230, 240, 0.92)";
+      ctx.font = "700 9px 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(shown, LOGICAL_W * 0.5, 16);
+    }
+    ctx.restore();
+  }
+
+  function tick(now) {
+    const dt = Math.min(0.05, (now - lastFrame) / 1000);
+    lastFrame = now;
+    phase += dt;
+    landingSquash = Math.max(0, landingSquash - dt * 3.5);
+    if (captionTimer > 0) {
+      captionTimer -= dt;
+      if (captionTimer <= 0 && (caption === "LISTENING ON" || caption === "LISTENING OFF")) caption = "";
+    }
+
+    if (animState === State.WHEEL) {
+      wheelBlend = Math.min(1.0, wheelBlend + dt * 4.5);
+      const speed = 250.0 * (0.4 + 0.6 * wheelBlend);
+      wheelAngle = (wheelAngle + facing * speed * dt * 1.45) % 360;
+      const dx = (targetX ?? posX) - posX;
+      if (Math.abs(dx) <= speed * dt + 2.0) {
+        posX = targetX ?? posX;
+        targetX = null;
+        animState = State.IDLE;
+        landingSquash = 0.6;
+        stateTimer = 3.0 + Math.random() * 4.0;
+      } else {
+        posX += Math.sign(dx) * speed * dt;
+      }
+    } else if (animState === State.WALK || animState === State.MOONWALK) {
+      wheelBlend = Math.max(0, wheelBlend - dt * 4.5);
+      const speed = animState === State.MOONWALK ? 48.0 : 64.0;
+      walkCycle += dt * 5.2;
+      const dx = (targetX ?? posX) - posX;
+      if (targetX === null || Math.abs(dx) <= speed * dt + 1.5) {
+        if (targetX !== null) posX = targetX;
+        targetX = null;
+        animState = State.IDLE;
+        stateTimer = 3.0 + Math.random() * 4.5;
+        caption = "";
+      } else {
+        if (animState !== State.MOONWALK) facing = dx >= 0 ? 1 : -1;
+        posX += Math.sign(dx) * speed * dt;
+      }
+    } else {
+      wheelBlend = Math.max(0, wheelBlend - dt * 4.0);
+      stateTimer -= dt;
+      if (stateTimer <= 0) {
+        if (captionTimer <= 0) caption = "";
+        pickNextBehavior();
+      }
+    }
+
+    if ((animState === State.WALK || animState === State.WHEEL || animState === State.MOONWALK) && now - lastPosPush > 32) {
+      lastPosPush = now;
+      invoke("set_pet_position", { x: Math.round(posX), y: Math.round(floorY) }).catch(() => {});
+    }
+
+    paint3D(phase);
+    requestAnimationFrame(tick);
+  }
+
+  canvas.addEventListener("mouseenter", () => {
+    if (hoverArmed && (animState === State.IDLE || animState === State.WALK)) {
+      hoverArmed = false;
+      startTrick(State.WAVE);
+    }
+  });
+  canvas.addEventListener("mouseleave", () => { hoverArmed = true; });
+  canvas.addEventListener("mousedown", (e) => {
+    if (e.button === 0) {
+      menu.classList.remove("open");
+      pointerDown = { x: e.screenX, y: e.screenY };
+      dragged = false;
+    }
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!pointerDown || dragged) return;
+    if (Math.hypot(e.screenX - pointerDown.x, e.screenY - pointerDown.y) > 4) {
+      dragged = true;
+      invoke("start_pet_drag").catch(() => {});
+    }
+  });
+  async function toggleHandsFreeFromPet() {
+    try {
+      const cur = await invoke("get_handsfree_status");
+      const next = !(cur && cur.enabled);
+      const st = await invoke("set_handsfree_enabled", { enabled: next });
+      listeningOn = !!(st && st.enabled);
+      caption = listeningOn ? "LISTENING ON" : "LISTENING OFF";
+      captionTimer = 2.0;
+    } catch (_) {}
+  }
+
+  function applyHandsFreeStatus(st) {
+    if (!st) return;
+    const was = listeningOn;
+    listeningOn = !!st.enabled;
+    if (was !== listeningOn && captionTimer <= 0) {
+      caption = listeningOn ? "LISTENING ON" : "LISTENING OFF";
+      captionTimer = 2.0;
+    }
+  }
+
+  window.addEventListener("mouseup", () => {
+    if (pointerDown && !dragged) {
+      if (clickTimer) clearTimeout(clickTimer);
+      clickTimer = setTimeout(() => {
+        clickTimer = 0;
+        toggleHandsFreeFromPet();
+      }, 280);
+    }
+    pointerDown = null;
+    dragged = false;
+  });
+  canvas.addEventListener("dblclick", () => {
+    if (clickTimer) { clearTimeout(clickTimer); clickTimer = 0; }
+    menu.classList.remove("open");
+    invoke("restore_from_pet");
+  });
+  canvas.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    menu.classList.toggle("open");
+  });
+
+  document.getElementById("m-restore").addEventListener("click", () => {
+    menu.classList.remove("open");
+    invoke("restore_from_pet");
+  });
+  document.getElementById("m-wave").addEventListener("click", () => {
+    menu.classList.remove("open");
+    startTrick(State.WAVE);
+  });
+  document.getElementById("m-trick").addEventListener("click", () => {
+    menu.classList.remove("open");
+    startTrick(CLICK_CYCLE[clickCycle % CLICK_CYCLE.length]);
+    clickCycle += 1;
+  });
+  document.getElementById("m-roll").addEventListener("click", () => {
+    menu.classList.remove("open");
+    const delta = (posX > (minX + maxX) * 0.5 ? -1 : 1) * 260;
+    targetX = Math.max(minX + 16, Math.min(maxX - 16, posX + delta));
+    facing = targetX >= posX ? 1 : -1;
+    animState = State.WHEEL;
+  });
+  mStay.addEventListener("click", async () => {
+    const stay = await invoke("toggle_pet_stay");
+    mStay.textContent = "Stay on Monitor: " + (stay ? "On" : "Off");
+    menu.classList.remove("open");
+    refreshBounds(true);
+  });
+  mMute.addEventListener("click", async () => {
+    const muted = await invoke("toggle_pet_mute");
+    mMute.textContent = "Mute Voice: " + (muted ? "On" : "Off");
+    menu.classList.remove("open");
+  });
+  document.getElementById("m-quit").addEventListener("click", () => invoke("quit_app"));
+
+  const hash = location.hash || "";
+  if (hash.includes("pose=")) {
+    const p = hash.split("pose=")[1];
+    if (p === "walk") { animState = State.WALK; walkCycle = 1.15; }
+    else if (p === "wheel") { animState = State.WHEEL; wheelBlend = 1.0; wheelAngle = 32; }
+    else if (p === "wave") { animState = State.WAVE; phase = 2.4; }
+    else { animState = State.IDLE; phase = 1.0; }
+    paint3D(phase);
+    return;
+  }
+
+  invoke("get_handsfree_status").then(applyHandsFreeStatus).catch(() => {});
+  const ev = window.__TAURI__ && window.__TAURI__.event;
+  if (ev && typeof ev.listen === "function") {
+    ev.listen("handsfree-state", (e) => applyHandsFreeStatus(e.payload));
+  }
+  refreshBounds(true);
+  setInterval(() => refreshBounds(false), 5000);
+  requestAnimationFrame(tick);
+})();

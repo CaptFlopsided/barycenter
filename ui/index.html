@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Barycenter</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg class="bary-emblem" viewBox="0 0 48 48" aria-hidden="true">
+            <ellipse cx="24" cy="24" rx="20" ry="8.5" fill="none" stroke="rgba(56,214,255,0.55)" stroke-width="1"/>
+            <ellipse cx="24" cy="24" rx="13" ry="18" fill="none" stroke="rgba(245,165,36,0.5)" stroke-width="1" transform="rotate(32 24 24)"/>
+            <circle cx="9.5" cy="22.5" r="2.6" fill="#38d6ff"/>
+            <circle cx="37" cy="26" r="2.1" fill="#ffbe55"/>
+            <circle cx="24" cy="24" r="4.2" fill="#f5a524"/>
+            <circle cx="24" cy="24" r="1.6" fill="#fff4d6"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div id="brand-title" class="brand-title">Barycenter</div>
+          <div class="brand-sub">AI Companion System</div>
+        </div>
+      </div>
+      <div id="coord-status" class="coord-pill"><span class="beacon"></span> Coordinator · Online</div>
+
+      <nav class="nav-list">
+        <div class="nav-section">Flight Deck</div>
+        <button id="nav-new-chat" class="nav-btn active" data-view="chat">
+          <span class="nav-ico">+</span> Chat
+        </button>
+        <button id="nav-subagents" class="nav-btn" data-view="subagents">
+          <span class="nav-ico">&#9670;</span> Sub-Agents
+        </button>
+        <button id="nav-skills" class="nav-btn" data-view="agent" data-open-agent-tab="skills">
+          <span class="nav-ico">&#9638;</span> Skills
+        </button>
+        <button id="nav-jobs" class="nav-btn" data-view="agent" data-open-agent-tab="jobs">
+          <span class="nav-ico">&#9201;</span> Scheduled Jobs
+        </button>
+        <button id="nav-models" class="nav-btn" data-view="models">
+          <span class="nav-ico">&#9881;</span> Settings
+        </button>
+        <div class="nav-section">Systems</div>
+        <button id="nav-workspace" class="nav-btn" data-view="workspace">
+          <span class="nav-ico">&lt;/&gt;</span> Workspace &amp; Code
+        </button>
+        <button id="nav-fleet" class="nav-btn" data-view="fleet">
+          <span class="nav-ico">&#9673;</span> Services
+        </button>
+        <button id="nav-catchup" class="nav-btn" data-view="catchup">
+          <span class="nav-ico">&#9889;</span> Catch Me Up
+        </button>
+        <button id="nav-agent" class="nav-btn" data-view="agent">
+          <span class="nav-ico">&#9733;</span> Agent Hub <span id="jobs-badge" class="nav-badge" style="display:none;">0</span>
+        </button>
+        <div class="sidebar-crew">
+          <div class="nav-section">Orbiting Crew</div>
+          <div id="sidebar-subagent-list" class="sidebar-crew-list">
+            <div class="muted" style="font-size:11px;padding:4px 8px;">No specialists yet</div>
+          </div>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="btn-minimize-pet" class="pet-btn" title="Minimize to 3D desktop companion">
+          Minimize to Companion
+        </button>
+        <button id="nav-connect-apps" class="connect-btn" data-view="connect">
+          <span class="dot-live"></span> Connect Apps
+        </button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span id="view-title" class="view-title">Barycenter Chat</span>
+          <span id="provider-pill" class="pill">ollama</span>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-handsfree-toggle" class="ghost-btn hf-pill hf-standby" title="Always-on Hands-Free Voice (click to pause/resume)"><span id="hf-dot" class="hf-dot"></span><span id="hf-label">Hands-Free: Say "Barycenter"</span></button><button id="btn-thinking-toggle" class="ghost-btn" title="Toggle model reasoning / thinking mode">Thinking: OFF</button><button id="btn-voice-toggle" class="ghost-btn" title="Toggle Auto-Speak">Voice: ON</button><button id="btn-stop-voice" class="ghost-btn" style="display:none;border-color:#ff6b6b;color:#ff8f8f;" title="Stop Speaking">Stop Voice</button>
+          <button id="btn-screen-vision" class="ghost-btn" title="Screen Copilot (Ctrl+Alt+C)">Screen Vision</button>
+          <button id="btn-media-prev" class="icon-btn" title="Previous Track">&#9198;</button>
+          <button id="btn-media-play" class="icon-btn" title="Play / Pause">&#9199;</button>
+          <button id="btn-media-next" class="icon-btn" title="Next Track">&#9197;</button>
+          <button id="btn-top-robot" class="ghost-btn" title="Summon 3D Desktop Companion">Companion</button>
+        </div>
+      </header>
+
+      <div class="telemetry-strip" aria-label="Flight telemetry">
+        <span class="telem-item">Model <strong id="telem-model">OLLAMA</strong></span>
+        <span class="telem-item">Voice <strong id="telem-voice" class="cyan">HANDS-FREE</strong></span>
+        <span class="telem-item">Desktop <strong id="telem-desktop" class="gold">READY</strong></span>
+      </div>
+
+      <div id="setup-banner" class="setup-banner" style="display:none;">
+        <div>
+          <strong>Connect a model to start chatting.</strong>
+          <span class="muted"> Use local Ollama or paste an API key. This takes about a minute.</span>
+        </div>
+        <button id="btn-open-setup" class="primary-btn">Set up provider</button>
+      </div>
+
+      <section id="view-chat" class="view active">
+        <div id="chat-scroll" class="chat-scroll">
+          <div id="hero-empty" class="hero-empty">
+            <div class="hero-kicker">Endurance Flight Deck</div>
+            <h1 id="hero-greeting">Good evening.</h1>
+            <p class="hero-sub">Zero GPU overhead · Native Rust backend · Local-first providers</p>
+            <div class="quick-grid">
+              <button class="quick-card" data-prompt="Give me a quick system check across my desktop and configured local services.">
+                <div class="qc-title">Service Health Check</div>
+                <div class="qc-desc">Check the model provider and any optional voice, vision, or Home Assistant setup.</div>
+              </button>
+              <button class="quick-card" data-action="screen-vision">
+                <div class="qc-title">Screen Copilot (Ctrl+Alt+C)</div>
+                <div class="qc-desc">Inspect your active screen when a local vision URL is configured.</div>
+              </button>
+              <button class="quick-card" data-action="open-connect">
+                <div class="qc-title">Connect Apps</div>
+                <div class="qc-desc">Open Ollama, API keys, Gmail, GitHub, Discord, and Slack in your browser.</div>
+              </button>
+              <button class="quick-card" data-action="open-workspace">
+                <div class="qc-title">Workspace &amp; Coding Tools</div>
+                <div class="qc-desc">Search code, read and patch files, inspect git, and run cargo or npm tests.</div>
+              </button>
+            </div>
+          </div>
+          <div id="messages-list" class="messages-list"></div>
+        </div>
+
+        <div class="chat-footer">
+          <form id="chat-form" class="composer">
+            <button type="button" id="btn-mic" class="ghost-btn" title="Click or Ctrl+Space to Talk (auto-sends when you pause)">Talk</button>
+            <div id="mic-meter-wrap" class="mic-meter-wrap" title="Live microphone level"><div id="mic-level-bar" class="mic-level-bar"></div></div>
+            <select id="chat-mic-select" class="chat-mic-select" title="Select active microphone"><option value="-1">Default Mic</option></select>
+            <textarea id="chat-input" rows="1" placeholder="Message Barycenter... (Enter to send, Shift+Enter for a new line)" autocomplete="off" spellcheck="true"></textarea>
+            <button type="button" id="btn-speak-last" class="ghost-btn" title="Speak last reply">Speak</button>
+            <button type="button" id="btn-stop-chat" class="ghost-btn stop-chat-btn" style="display:none;" title="Stop generating">Stop</button>
+            <button type="submit" id="btn-send" class="primary-btn">Send</button>
+          </form>
+          <div class="audio-out-bar">
+            <span class="audio-out-label">Output</span>
+            <select id="chat-output-select" class="chat-output-select" title="Barycenter audio output device"><option value="-1">Default Output</option></select>
+            <input id="chat-output-volume" class="chat-output-volume" type="range" min="0" max="100" value="85" title="Barycenter output volume" />
+            <span id="chat-output-volume-label" class="audio-out-pct">85%</span>
+            <button type="button" id="btn-chat-test-output" class="ghost-btn audio-out-test" title="Test audio output">Test</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-workspace" class="view">
+        <div class="panel-header">
+          <div class="panel-kicker">Systems · Workspace</div>
+          <h2>Workspace &amp; Native Coding Tools</h2>
+          <p class="muted">Zero-popup native Rust file explorer, regex search, patcher, git inspector, and build/test runner.</p>
+        </div>
+        <div class="code-toolbar">
+          <input id="code-root-input" type="text" value="." placeholder="Project directory path" />
+          <button id="btn-code-list" class="primary-btn">List Files</button>
+          <button id="btn-git-status" class="ghost-btn">Git Status</button>
+          <button id="btn-git-diff" class="ghost-btn">Git Diff</button>
+          <button id="btn-git-log" class="ghost-btn">Git Log</button>
+        </div>
+        <div class="code-grid">
+          <div class="card">
+            <h3>Code Search</h3>
+            <div class="row">
+              <input id="code-search-pattern" type="text" placeholder="Regex or text pattern..." />
+              <button id="btn-code-search" class="primary-btn">Search</button>
+            </div>
+            <pre id="code-search-out" class="code-out">Search results appear here (skips target/, node_modules/, .git/).</pre>
+          </div>
+          <div class="card">
+            <h3>Headless Command Runner</h3>
+            <div class="row">
+              <input id="code-cmd-input" type="text" value="cargo test" placeholder="cargo check, cargo test, npm test..." />
+              <button id="btn-code-run" class="primary-btn">Run</button>
+            </div>
+            <pre id="code-cmd-out" class="code-out">Runs with CREATE_NO_WINDOW and scrubbed secrets.</pre>
+          </div>
+        </div>
+        <div class="card" style="margin-top:14px;">
+          <h3>File Reader &amp; Output</h3>
+          <div class="row">
+            <input id="code-file-path" type="text" placeholder="Full file path to read..." />
+            <button id="btn-code-read" class="ghost-btn">Read File</button>
+          </div>
+          <pre id="code-main-out" class="code-out tall">Select a command or file to inspect.</pre>
+        </div>
+      </section>
+
+      <section id="view-fleet" class="view">
+        <div class="panel-header row-between">
+          <div>
+            <div class="panel-kicker">Systems · Services</div>
+            <h2>Services</h2>
+            <p class="muted">Live probes for Barycenter, the active model provider, and optional voice, vision, and Home Assistant integrations.</p>
+          </div>
+          <button id="btn-fleet-refresh" class="primary-btn">Refresh</button>
+        </div>
+        <div id="fleet-grid" class="cards-grid"></div>
+      </section>
+
+      <section id="view-catchup" class="view">
+        <div class="panel-header">
+          <div class="panel-kicker">Flight Deck · Briefing</div>
+          <h2>Catch Me Up</h2>
+          <p class="muted">One-click voice briefings, screen vision, and quick status summaries from Barycenter.</p>
+        </div>
+        <div class="cards-grid">
+          <div class="card">
+            <h3>Voice Catch-Me-Up Briefing</h3>
+            <p class="muted">Ask Barycenter for a crisp spoken summary of priorities, local services, and open items.</p>
+            <button class="primary-btn catchup-trigger" data-prompt="Give me a concise spoken Catch Me Up briefing across my projects and local systems.">Run Voice Briefing</button>
+          </div>
+          <div class="card">
+            <h3>Screen Copilot</h3>
+            <p class="muted">Inspect what is currently on your screen when a vision endpoint is configured.</p>
+            <button class="primary-btn" id="btn-catchup-screen">Inspect My Screen</button>
+          </div>
+          <div class="card">
+            <h3>Local Service Check</h3>
+            <p class="muted">Verify the model provider and any optional STT, TTS, vision, and Home Assistant setup.</p>
+            <button class="ghost-btn" id="btn-catchup-fleet">Open Services</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-models" class="view">
+        <div class="panel-header">
+          <div class="panel-kicker">Flight Deck · Settings</div>
+          <h2>Personality &amp; Model Router</h2>
+          <p class="muted">Use Ollama locally, your OpenAI API key, or any OpenAI-compatible server such as LM Studio, llama.cpp, OpenRouter, Groq, or vLLM.</p>
+        </div>
+        <div class="code-grid">
+          <div class="card">
+            <h3>Active LLM Provider</h3>
+            <label class="field-label">Provider
+              <select id="llm-provider-select">
+                <option value="ollama">Ollama (Local)</option>
+                <option value="openai_api">OpenAI API</option>
+                <option value="custom_openai">Custom OpenAI-Compatible</option>
+              </select>
+            </label>
+            <label class="field-label">Ollama Base URL
+              <input id="llm-ollama-url" type="text" placeholder="http://127.0.0.1:11434/v1" />
+            </label>
+            <label class="field-label">Ollama Model
+              <input id="llm-ollama-model" type="text" placeholder="llama3.2" />
+            </label>
+            <label class="field-label">OpenAI API Model
+              <input id="llm-openai-model" type="text" placeholder="gpt-4o-mini" />
+            </label>
+            <label class="field-label">OpenAI API Key (stored locally, never returned)
+              <input id="llm-openai-key" type="password" placeholder="Leave blank to keep existing" />
+            </label>
+            <label class="field-label">Custom Base URL
+              <input id="llm-custom-url" type="text" placeholder="http://127.0.0.1:1234/v1" />
+            </label>
+            <label class="field-label">Custom Model
+              <input id="llm-custom-model" type="text" placeholder="local-model" />
+            </label>
+            <label class="field-label">Custom API Key (optional)
+              <input id="llm-custom-key" type="password" placeholder="Leave blank to keep existing" />
+            </label>
+            <div id="settings-detect-chips" class="preset-chips" aria-label="Detected local servers"></div>
+            <div class="row" style="margin-top:12px;">
+              <button id="btn-llm-save" class="primary-btn">Save Config</button>
+              <button id="btn-llm-test" class="ghost-btn">Test Provider</button>
+              <button id="btn-settings-test" class="ghost-btn">Test Connection</button>
+            </div>
+            <div id="llm-test-status" class="status-line"></div>
+            <div id="settings-test-status" class="status-line"></div>
+          </div>
+
+          <div class="card">
+            <h3>Assistant Personality</h3>
+            <label class="field-label">Assistant name
+              <input id="assistant-name" type="text" maxlength="32" placeholder="Barycenter" />
+            </label>
+            <label class="field-label">Wake word
+              <input id="wake-word" type="text" maxlength="32" placeholder="barycenter" />
+            </label>
+            <label class="slider-row">
+              <span>Humor <strong id="val-humor">75%</strong></span>
+              <input id="slider-humor" type="range" min="0" max="100" value="75" />
+            </label>
+            <label class="slider-row">
+              <span>Honesty <strong id="val-honesty">90%</strong></span>
+              <input id="slider-honesty" type="range" min="0" max="100" value="90" />
+            </label>
+            <label class="slider-row">
+              <span>Discretion <strong id="val-discretion">65%</strong></span>
+              <input id="slider-discretion" type="range" min="0" max="100" value="65" />
+            </label>
+            <div class="field" style="margin-top:14px;">
+              <label for="mic-select">Voice Input Microphone</label>
+              <select id="mic-select"><option value="-1">Default Microphone</option></select>
+            </div>
+            <div class="field audio-out-settings" style="margin-top:14px;">
+              <label for="output-select">Audio Output Device (Barycenter voice)</label>
+              <div class="row">
+                <select id="output-select"><option value="-1">Default Output</option></select>
+                <button type="button" id="btn-test-output" class="ghost-btn" title="Play a test line on the selected output">Test</button>
+              </div>
+              <label for="output-volume" style="margin-top:8px;">Output Volume <strong id="output-volume-label">85%</strong></label>
+              <input id="output-volume" type="range" min="0" max="100" value="85" />
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;margin-top:12px;font-size:12px;">
+              <input id="autostart-toggle" type="checkbox" /> Run at Login
+            </label>
+            <button id="btn-save-personality" class="primary-btn" style="margin-top:12px;">Save Personality</button>
+            <div id="personality-status" class="status-line"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:14px;">
+          <h3>Optional Integrations</h3>
+          <p class="muted">Leave a field blank to keep that integration in a clean Not configured state.</p>
+          <div class="code-grid">
+            <label class="field-label">Home Assistant URL
+              <input id="int-ha-url" type="text" placeholder="http://127.0.0.1:8123" />
+            </label>
+            <label class="field-label">Home Assistant Token
+              <input id="int-ha-token" type="password" placeholder="Leave blank to keep existing" />
+            </label>
+            <label class="field-label">Speech-to-Text URL
+              <input id="int-stt-url" type="text" placeholder="http://127.0.0.1:8080/inference" />
+            </label>
+            <label class="field-label">Text-to-Speech URL
+              <input id="int-tts-url" type="text" placeholder="http://127.0.0.1:5000/synthesize" />
+            </label>
+            <label class="field-label">Vision URL
+              <input id="int-vision-url" type="text" placeholder="http://127.0.0.1:8081/describe" />
+            </label>
+            <label class="field-label">Vision Model (optional)
+              <input id="int-vision-model" type="text" placeholder="local-vision" />
+            </label>
+          </div>
+          <div class="row" style="margin-top:12px;">
+            <button id="btn-int-save" class="primary-btn">Save Integrations</button>
+          </div>
+          <div id="int-status" class="status-line"></div>
+        </div>
+
+        <div class="card" style="margin-top:14px;">
+          <h3>Community &amp; Feedback</h3>
+          <p class="muted">Report bugs or request features without sending chats, keys, or other private data. Diagnostics stay on this computer until you copy them.</p>
+          <div class="row community-actions">
+            <button type="button" id="btn-report-bug" class="primary-btn">Report a Bug</button>
+            <button type="button" id="btn-request-feature" class="ghost-btn">Request a Feature</button>
+            <button type="button" id="btn-copy-diagnostics" class="ghost-btn">Copy Sanitized Diagnostics</button>
+          </div>
+          <div id="community-status" class="status-line"></div>
+        </div>
+      </section>
+
+      <section id="view-agent" class="view">
+        <div class="panel-header">
+          <div class="panel-kicker">Flight Deck · Agent Hub</div>
+          <h2>Agent Hub · Memory, Skills &amp; Scheduled Jobs</h2>
+          <p class="muted">Persistent cross-session memories, reusable Markdown skills, and native background scheduled routines.</p>
+        </div>
+        <div class="agent-subtabs">
+          <button id="tab-agent-memory" class="ghost-btn active" data-agent-tab="memory">Memory</button>
+          <button id="tab-agent-skills" class="ghost-btn" data-agent-tab="skills">Skills</button>
+          <button id="tab-agent-jobs" class="ghost-btn" data-agent-tab="jobs">Scheduled Jobs</button>
+        </div>
+
+        <div id="agent-pane-memory" class="agent-pane active">
+          <div class="card" style="margin-bottom:14px;">
+            <h3>Add Durable Memory</h3>
+            <div class="agent-form-row">
+              <select id="mem-category" class="agent-input" style="max-width:160px;">
+                <option value="fact">fact</option>
+                <option value="preference">preference</option>
+                <option value="project">project</option>
+                <option value="system">system</option>
+              </select>
+              <input id="mem-content" class="agent-input" type="text" placeholder="e.g. Prefer concise answers without filler" />
+              <button id="btn-mem-add" class="primary-btn">Remember</button>
+            </div>
+            <div class="agent-form-row" style="margin-top:8px;">
+              <input id="mem-search" class="agent-input" type="text" placeholder="Search memories..." />
+              <button id="btn-mem-refresh" class="ghost-btn">Refresh</button>
+            </div>
+          </div>
+          <div id="memory-list" class="agent-list"></div>
+        </div>
+
+        <div id="agent-pane-skills" class="agent-pane">
+          <div class="agent-skills-grid">
+            <div class="card">
+              <div class="skill-lib-head">
+                <h3>Skills Library</h3>
+                <div class="skill-editor-actions">
+                  <button id="btn-skill-new" class="primary-btn">+ New</button>
+                </div>
+              </div>
+              <div id="skills-list" class="agent-list"></div>
+            </div>
+            <div class="card">
+              <h3>Skill Editor</h3>
+              <label for="skill-name">Name</label>
+              <input id="skill-name" class="agent-input" type="text" placeholder="e.g. daily-brief" />
+              <label for="skill-desc" style="margin-top:8px;">Description</label>
+              <input id="skill-desc" class="agent-input" type="text" placeholder="Short 1-line summary" />
+              <label for="skill-triggers" style="margin-top:8px;">Triggers (comma-separated)</label>
+              <input id="skill-triggers" class="agent-input" type="text" placeholder="morning brief, daily brief" />
+              <label for="skill-body" style="margin-top:8px;">Instructions (Markdown)</label>
+              <textarea id="skill-body" class="agent-textarea" rows="10" placeholder="# Steps..."></textarea>
+              <div class="skill-editor-actions" style="margin-top:10px;">
+                <button id="btn-skill-save" class="primary-btn">Save Skill</button>
+                <button id="btn-skill-delete" class="ghost-btn">Delete</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="agent-pane-jobs" class="agent-pane">
+          <div class="card" style="margin-bottom:14px;">
+            <h3>Create Scheduled Job</h3>
+            <div class="agent-form-row">
+              <input id="job-name" class="agent-input" type="text" placeholder="Job name (e.g. Hourly Service Check)" style="max-width:240px;" />
+              <input id="job-interval" class="agent-input" type="number" min="1" value="60" style="max-width:110px;" title="Interval in minutes" />
+              <span class="muted" style="align-self:center;font-size:12px;">min</span>
+              <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px;"><input id="job-enabled" type="checkbox" checked /> Enabled</label>
+              <button id="btn-job-save" class="primary-btn">Save Job</button>
+            </div>
+            <textarea id="job-prompt" class="agent-textarea" rows="2" style="margin-top:8px;" placeholder="Prompt Barycenter will run quietly in the background (read-only tools)..."></textarea>
+          </div>
+          <div id="jobs-list" class="agent-list"></div>
+        </div>
+      </section>
+
+      <section id="view-subagents" class="view">
+        <div class="panel-header">
+          <div class="panel-kicker">Mission Crew · Orbiting Specialists</div>
+          <h2>Specialist Sub-Agents</h2>
+          <p class="muted">The named coordinator owns the pet, voice, and desktop controls. Sub-agents are lightweight specialists with their own capped memory and chat.</p>
+        </div>
+        <div class="preset-chips template-strip" id="subagent-templates" aria-label="Starter templates">
+          <button type="button" class="ghost-btn template-chip" data-subagent-template="coding">Coding Helper</button>
+          <button type="button" class="ghost-btn template-chip" data-subagent-template="research">Research Analyst</button>
+          <button type="button" class="ghost-btn template-chip" data-subagent-template="writing">Writing Editor</button>
+          <button type="button" class="ghost-btn template-chip" data-subagent-template="gaming">Gaming &amp; Discord Buddy</button>
+        </div>
+        <div class="agent-skills-grid">
+          <div class="card">
+            <div class="skill-lib-head">
+              <h3>Sub-Agents</h3>
+              <button type="button" id="btn-subagent-new" class="primary-btn">+ New</button>
+            </div>
+            <div id="subagent-list" class="agent-list"></div>
+          </div>
+          <div class="card">
+            <h3>Sub-Agent Editor</h3>
+            <label class="field-label">Name
+              <input id="subagent-name" class="agent-input" type="text" maxlength="40" placeholder="Research" />
+            </label>
+            <label class="field-label">Role
+              <input id="subagent-role" class="agent-input" type="text" maxlength="80" placeholder="Research, Coding, Finance, Gaming" />
+            </label>
+            <label class="field-label">Model override (optional)
+              <input id="subagent-model" class="agent-input" type="text" maxlength="80" placeholder="Leave blank to use the coordinator model" />
+            </label>
+            <label class="field-label">Instructions
+              <textarea id="subagent-instructions" class="agent-textarea" rows="5" maxlength="2000" placeholder="What this specialist should do..."></textarea>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;">
+              <input id="subagent-desktop" type="checkbox" /> Allow OS desktop control
+            </label>
+            <div class="skill-editor-actions" style="margin-top:10px;">
+              <button type="button" id="btn-subagent-save" class="primary-btn">Save Sub-Agent</button>
+              <button type="button" id="btn-subagent-delete" class="ghost-btn">Delete</button>
+            </div>
+            <label class="field-label" style="margin-top:12px;">Chat with this specialist
+              <textarea id="subagent-chat-input" class="agent-textarea" rows="3" placeholder="Ask this sub-agent..."></textarea>
+            </label>
+            <div class="skill-editor-actions" style="margin-top:8px;">
+              <button type="button" id="btn-subagent-chat" class="primary-btn">Send to Sub-Agent</button>
+            </div>
+            <pre id="subagent-chat-out" class="code-out">Replies appear here.</pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-connect" class="view">
+        <div class="panel-header">
+          <div class="panel-kicker">Systems · Connect</div>
+          <h2>Connect Apps</h2>
+          <p class="muted">Open Ollama, API key pages, Home Assistant, and everyday web apps in your browser. Optional services stay idle until you configure them.</p>
+        </div>
+        <div id="connect-apps-grid" class="cards-grid"></div>
+      </section>
+
+      <footer class="telem-footer" id="telem-footer">
+        <span>Barycenter 0.1.0</span>
+        <span id="telem-status"><span class="beacon"></span> Coordinator Online</span>
+        <span id="telem-link">Local · Standby</span>
+      </footer>
+    </main>
+  </div>
+
+  <div id="setup-modal" class="setup-modal" style="display:none;">
+    <div class="setup-card">
+      <div class="setup-hero">
+        <div class="brand-mark">
+          <svg class="bary-emblem" viewBox="0 0 48 48" aria-hidden="true">
+            <ellipse cx="24" cy="24" rx="20" ry="8.5" fill="none" stroke="rgba(56,214,255,0.55)" stroke-width="1"/>
+            <ellipse cx="24" cy="24" rx="13" ry="18" fill="none" stroke="rgba(245,165,36,0.5)" stroke-width="1" transform="rotate(32 24 24)"/>
+            <circle cx="9.5" cy="22.5" r="2.6" fill="#38d6ff"/>
+            <circle cx="37" cy="26" r="2.1" fill="#ffbe55"/>
+            <circle cx="24" cy="24" r="4.2" fill="#f5a524"/>
+            <circle cx="24" cy="24" r="1.6" fill="#fff4d6"/>
+          </svg>
+        </div>
+        <div>
+          <div class="setup-kicker">First Orbit · Setup</div>
+          <h2 id="setup-title">Welcome to Barycenter</h2>
+        </div>
+      </div>
+      <p class="muted">Name your companion, then choose a model provider. Ollama needs no API key. OpenAI and custom servers can be added now or later.</p>
+      <label class="field-label">Assistant name
+        <input id="setup-assistant-name" type="text" maxlength="32" value="Barycenter" />
+      </label>
+      <label class="field-label">Wake word
+        <input id="setup-wake-word" type="text" maxlength="32" value="barycenter" />
+      </label>
+      <div id="setup-detect-chips" class="preset-chips" aria-label="Detected local servers"></div>
+      <label class="field-label">Provider
+        <select id="setup-provider">
+          <option value="ollama">Ollama (Local)</option>
+          <option value="openai_api">OpenAI API</option>
+          <option value="custom_openai">Custom OpenAI-Compatible</option>
+        </select>
+      </label>
+      <label class="field-label">Ollama Base URL
+        <input id="setup-ollama-url" type="text" value="http://127.0.0.1:11434/v1" />
+      </label>
+      <label class="field-label">Ollama Model
+        <input id="setup-ollama-model" type="text" value="llama3.2" />
+      </label>
+      <label class="field-label">OpenAI API Key
+        <input id="setup-openai-key" type="password" placeholder="sk-..." />
+      </label>
+      <label class="field-label">OpenAI Model
+        <input id="setup-openai-model" type="text" value="gpt-4o-mini" />
+      </label>
+      <label class="field-label">Custom Base URL
+        <input id="setup-custom-url" type="text" placeholder="http://127.0.0.1:1234/v1" />
+      </label>
+      <label class="field-label">Custom Model
+        <input id="setup-custom-model" type="text" placeholder="local-model" />
+      </label>
+      <label class="field-label">Custom API Key (optional)
+        <input id="setup-custom-key" type="password" placeholder="Optional" />
+      </label>
+      <div class="setup-actions" style="margin-top:14px;">
+        <button id="btn-setup-save" class="primary-btn">Save and continue</button>
+        <button id="btn-setup-test" class="ghost-btn">Test Connection</button>
+        <button id="btn-setup-skip" class="ghost-btn">Skip for now</button>
+      </div>
+      <div id="setup-status" class="status-line"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>

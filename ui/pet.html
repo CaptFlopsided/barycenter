@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Barycenter Companion</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    html, body {
+      width: 184px;
+      height: 210px;
+      background: transparent;
+      overflow: hidden;
+      font-family: "Segoe UI", sans-serif;
+    }
+    #pet-canvas {
+      width: 184px;
+      height: 210px;
+      display: block;
+      cursor: grab;
+    }
+    #pet-canvas:active { cursor: grabbing; }
+    #ctx-menu {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      width: 168px;
+      background: rgba(15, 19, 25, 0.96);
+      border: 1px solid #323B4A;
+      border-radius: 10px;
+      padding: 5px;
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.6);
+      z-index: 99;
+    }
+    #ctx-menu.open { display: flex; }
+    #ctx-menu button {
+      background: transparent;
+      border: none;
+      color: #E8ECF2;
+      text-align: left;
+      padding: 6px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    #ctx-menu button:hover { background: #262F3E; }
+    #ctx-menu button.danger { color: #F06A6A; }
+  </style>
+</head>
+<body>
+  <canvas id="pet-canvas" width="184" height="210" title="Drag to move · Double-click to open Barycenter · Right-click for menu"></canvas>
+  <div id="ctx-menu">
+    <button id="m-restore">Restore Barycenter</button>
+    <button id="m-wave">Wave Hello</button>
+    <button id="m-trick">Do a trick</button>
+    <button id="m-roll">Pinwheel Roll</button>
+    <button id="m-stay">Stay on Monitor: Off</button>
+    <button id="m-mute">Mute Voice: Off</button>
+    <button id="m-quit" class="danger">Quit Barycenter</button>
+  </div>
+  <script src="pet.js"><\/script>
+</body>
+</html>
