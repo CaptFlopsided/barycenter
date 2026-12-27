@@ -653,7 +653,7 @@ async fn execute_tool_inner(
                 kind,
                 parameters,
                 command: args.get("command").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                script_body: args.get("script_body").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                script: args.get("script").or_else(|| args.get("script_body")).and_then(|v| v.as_str()).map(|s| s.to_string()),
                 script_ext: args.get("script_ext").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 url: args.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 method: args.get("method").and_then(|v| v.as_str()).map(|s| s.to_string()),

@@ -536,13 +536,13 @@ pub async fn execute_extension(
                     }
                     _ => {
                         #[cfg(windows)]
-                        let mut c = {
+                        let c = {
                             let mut c = tokio::process::Command::new("cmd");
                             c.arg("/C").arg(&sp);
                             c
                         };
                         #[cfg(not(windows))]
-                        let mut c = {
+                        let c = {
                             let mut c = tokio::process::Command::new("sh");
                             c.arg(&sp);
                             c

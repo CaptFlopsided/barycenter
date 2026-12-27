@@ -188,6 +188,7 @@ pub fn delete_subagent(data_dir: &Path, id: &str) -> Result<(), String> {
 pub fn append_subagent_message(data_dir: &Path, id: &str, role: &str, content: &str) -> Result<SubAgentProfile, String> {
     let mut profile = get_subagent(data_dir, id)?;
     profile.messages.push(ChatMessage {
+        id: None,
         role: role.to_string(),
         content: truncate_chars(content, 4000),
         timestamp: chrono::Local::now().format("%H:%M").to_string(),
