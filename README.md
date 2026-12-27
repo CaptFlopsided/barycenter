@@ -1,100 +1,120 @@
 # Barycenter
 
-Barycenter is a native Rust + Tauri v2 desktop assistant with streaming chat, a local tool loop, durable memory, skills, scheduled jobs, and a 3D desktop companion.
+**Barycenter** is a free, open-source, 100% local desktop AI companion built in native Rust and Tauri v2 for Windows, macOS, and Linux.
 
-It is local-first. Model calls go only to the provider you configure. There is no telemetry.
+It gives you a fast desktop assistant that can chat, talk hands-free over speakers without echo loops, remember facts, run reusable skills and scheduled jobs, control desktop apps safely, author its own tools, recover interrupted multi-step runs, and walk across your monitors as a scalable 3D companion—all without telemetry, cloud accounts, or desktop GPU overhead.
+
+---
+
+## What Barycenter Does
+
+### 1. Streaming Chat & Branching Sessions
+- **Real-time streaming chat** with Markdown formatting, one-click Copy, Stop, and a **Thinking ON/OFF** toggle for reasoning models.
+- **Branching JSONL conversations:** Fork any message into a new branch to explore a different direction without losing your original thread. Switch sessions or branches from the chat bar, rewind, or compact long threads into clean checkpoints.
+
+### 2. Hands-Free Voice, Wake Word & Speaker-Safe Echo Cancellation
+- **Custom identity:** Set your own assistant name, wake word, and persisted personality sliders (including humor).
+- **Works out of the box:** Uses your operating system's built-in voice by default, or connects to your own local Whisper speech-to-text and local text-to-speech servers.
+- **Speaker Mode + Real-Time Acoustic Echo Cancellation (AEC):** Built-in pure-Rust 256-tap NLMS echo canceller with double-talk detection, paired with half-duplex Speaker Mode and a room-reverb cooldown. That means you can talk to Barycenter over desktop speakers without it hearing its own voice and cutting itself off.
+
+### 3. Autonomous Tool Loop & Safe Desktop Control
+- **Six-step tool loop:** Read-only tools run automatically so the assistant can gather context and answer in one go; mutating or sensitive actions pause for inline **Approve / Deny** confirmation.
+- **Desktop controls:** Launch installed apps, open allowlisted URIs, and focus windows cleanly across platforms.
+- **Zero console popups & zero desktop GPU load:** Runs with `--disable-gpu` so your GPU stays free for games or creative work, and Windows builds use the GUI subsystem with `CREATE_NO_WINDOW` so background helpers never flash terminal windows.
+
+### 4. Coordinator & Specialist Sub-Agents
+- Your main assistant acts as a coordinator and can delegate focused work to built-in specialist sub-agents, keeping complex tasks organized without cluttering your main chat.
+
+### 5. Hot-Loadable Self-Authored Tool Extensions
+- Teach Barycenter new capabilities on the fly from chat or **Agent Hub → Extensions**.
+- Supports three extension types: `command` (local scripts), `http_local` (local service calls), and `prompt_template` (reusable structured prompts).
+- Enforces strict slug/path validation, configurable 1–60s timeouts, 4,000-character output caps, and zero secret exposure.
+
+### 6. Durable Resumable Runs
+- Multi-step tool runs automatically checkpoint progress to disk after each step.
+- If the app restarts or crashes mid-run, Barycenter surfaces an inline recovery banner on next launch with one-click **Resume** or **Dismiss**, plus full history in **Agent Hub → Durable Runs**.
+
+### 7. Agent Hub: Memory, Skills & Scheduled Jobs
+- **Memory:** Durable local facts that persist across conversations.
+- **Skills:** Reusable Markdown playbooks (ships with three starter skills: `daily-brief.md`, `workspace-audit.md`, and `smart-home-helper.md`, and you can add your own or share them in [community-skills/](community-skills/)).
+- **Scheduled Jobs:** Lightweight background routines that run on your schedule and store compact in-place results.
+- **Strict small-file storage caps** so memory, skills, logs, sessions, and jobs stay fast and never eat RAM or disk space.
+
+### 8. Scalable 3D Desktop Companion
+- A floating, articulated 3D companion that walks along the bottom of your displays with multi-monitor floor grounding on Windows, Linux, and macOS.
+- Scale it live from **50% to 200%** using the Settings slider, **Right-Click → Size** presets, or `Ctrl+Scroll`, with optional **Stay on Monitor** pinning and quick **Speaker Mode** toggle from the right-click menu.
+
+### 9. Optional Local Integrations
+Stay completely quiet (**Not configured**) until you add them in **Personality & Models**:
+- **Home Assistant** (URL + long-lived token) for smart-home status and control
+- **Local Whisper / Speech-to-Text** server
+- **Local Text-to-Speech** server
+- **Local Vision** server for screen understanding
+
+---
 
 ## Quick Install (No Rust Required)
 
 Download the latest installer from [Releases](https://github.com/CaptFlopsided/barycenter/releases):
 
-- Windows: `.msi` or `.exe`
-- macOS: `.dmg`
-- Linux: `.AppImage` or `.deb`
+- **Windows:** `.msi` or `.exe`
+- **macOS:** `.dmg` (Universal Apple Silicon + Intel)
+- **Linux:** `.AppImage` or `.deb`
 
 Then:
-
 1. Install and open Barycenter.
-2. In the setup wizard, pick a detected local server or paste an API key, then click **Test Connection**.
-3. Save and start chatting. If no custom TTS server is configured, Barycenter speaks with the built-in OS voice.
+2. In the setup wizard, pick a detected local server (like Ollama) or paste an API key, then click **Test Connection**.
+3. Save and start chatting.
 
-## Features
+---
 
-- Token-by-token streaming chat with Markdown, Copy, Fork, and Stop
-- **Branching JSONL sessions:** fork any conversation turn into a new branch, switch sessions/branches in the chat bar, rewind, or compact long threads into checkpoints
-- **Hot-loadable self-authored tool extensions:** create `command`, `http_local`, or `prompt_template` tools via chat or **Agent Hub → Extensions** with strict path validation, timeouts, and zero secret exposure
-- **Durable resumable runs:** multi-step tool runs checkpoint automatically and surface an inline recovery banner after restarts with one-click **Resume** or **Dismiss**
-- **Speaker Mode + Real-Time Acoustic Echo Cancellation (AEC):** pure-Rust 256-tap NLMS echo canceller with double-talk detection plus half-duplex Speaker Mode and room-reverb cooldown so voice mode works cleanly on desktop speakers without self-interruption
-- Six-step autonomous tool loop (read-only tools run automatically; mutating tools pause for inline Approve / Deny)
-- Thinking ON/OFF toggle, custom assistant name, and custom wake word
-- Agent Hub for Memory, Skills, Scheduled Jobs, Extensions, and Durable Runs
-- Specialist sub-agents coordinated by the named assistant
-- Safe desktop controls for installed apps, allowlisted URIs, and window focus
-- Hard storage caps:
-  - `sessions/*.jsonl`: 24 sessions, 300 entries, 256 KB per file
-  - `extensions/*.json`: 64 extensions, 16 KB manifest / 32 KB script, 1–60s timeout, 4,000-char output cap
-  - `runs/*.json`: 30 durable runs, 40 steps per run
-  - `memory.json`: 500 entries, 500 characters each, oldest-entry eviction, compact JSON
-  - `skills/*.md`: 100 skills, 16 KB each
-  - `jobs.json`: 50 jobs, 2,000-character prompts, 1,600-character in-place `last_output`, compact JSON
-  - `barycenter-ui.log`: 512 KB rotating UI log
-- Optional Home Assistant, speech-to-text, text-to-speech, and screen vision
-- **Scalable 3D articulated desktop companion** (50%–200% live scaling via Settings slider, Right-Click → Size, or Ctrl+Scroll) with multi-monitor floor grounding on Windows, Linux, and macOS
-- Desktop GPU disabled (`--disable-gpu`)
-- Windows builds use a GUI subsystem and `CREATE_NO_WINDOW` so helper processes do not flash consoles
-
-## Quick start
+## Quick Start & Model Providers
 
 1. Install [Ollama](https://ollama.com/) and pull a model, for example `ollama pull llama3.2`.
 2. Start Barycenter.
 3. On first run, keep **Ollama (Local)** selected (`http://127.0.0.1:11434/v1`) and save.
 
-You can also paste an OpenAI API key or point Barycenter at any OpenAI-compatible server.
-
-## Providers
-
-| Provider | Base URL | API key |
+| Provider | Base URL | API Key |
 | --- | --- | --- |
 | Ollama (Local) | `http://127.0.0.1:11434/v1` | Not required |
 | OpenAI API | `https://api.openai.com/v1` | Required |
 | Custom OpenAI-Compatible | Your server URL | Optional |
 
-Custom mode works with LM Studio, llama.cpp, OpenRouter, Groq, vLLM, and similar `/v1/chat/completions` servers.
+Custom mode works with LM Studio, llama.cpp, OpenRouter, Groq, vLLM, and any `/v1/chat/completions` endpoint. API keys are stored only in your local app data directory and are never sent back to the UI.
 
-API keys are stored in the local app data directory and are never returned to the UI.
+---
 
-## Optional integrations
-
-These stay in a **Not configured** state until you add them in **Personality & Models**:
-
-- Home Assistant URL + token
-- Local Whisper / speech-to-text URL
-- Local text-to-speech URL
-- Local vision URL
-
-Unconfigured integrations do not probe private hosts or show connection errors.
-
-## Privacy
+## Privacy & Bounded Storage
 
 Barycenter is 100% local by default:
+- No telemetry and no bundled cloud account.
+- Chat, memory, skills, jobs, extensions, runs, and keys stay on your machine.
+- Network calls happen only when you chat with a configured provider, run web search, or call an optional integration you turned on.
 
-- No telemetry
-- No bundled cloud account
-- Chat, memory, skills, jobs, and keys stay on your machine
-- Network calls happen only when you chat with a configured provider, run web search, or use an optional integration you configured
+App data lives in:
+- **Windows:** `%APPDATA%\Barycenter`
+- **Linux:** `$XDG_DATA_HOME/Barycenter` or `~/.local/share/Barycenter`
+- **macOS:** `~/Library/Application Support/Barycenter`
 
-App data lives in `Barycenter` under the platform data directory:
+Hard storage caps keep the footprint tiny:
 
-- Windows: `%APPDATA%\Barycenter`
-- Linux: `$XDG_DATA_HOME/Barycenter` or `~/.local/share/Barycenter`
-- macOS: `~/Library/Application Support/Barycenter`
+| Store | Limit |
+| --- | --- |
+| `sessions/*.jsonl` | 24 sessions, 300 entries, 256 KB per file |
+| `extensions/*.json` | 64 extensions, 16 KB manifest / 32 KB script, 1–60s timeout, 4,000-char output cap |
+| `runs/*.json` | 30 durable runs, 40 steps per run |
+| `memory.json` | 500 entries, 500 chars each, oldest-entry eviction |
+| `skills/*.md` | 100 skills, 16 KB each |
+| `jobs.json` | 50 jobs, 2,000-char prompts, 1,600-char in-place `last_output` |
+| `barycenter-ui.log` | 512 KB rotating UI log |
 
-## Build from source
+---
+
+## Build from Source
 
 Requirements for every platform:
-
 - Rust stable
-- Node.js only if you want `node --check ui/app.js`
+- Node.js (optional, only for `node --check ui/app.js`)
 
 ```bash
 cd src-tauri
@@ -102,9 +122,9 @@ cargo test
 cargo build --release
 ```
 
-The UI is static HTML/CSS/JS in `ui/` and is bundled by Tauri. No separate frontend build step is required.
+The UI is static HTML/CSS/JS in `ui/` bundled directly by Tauri—no separate frontend build step is required.
 
-Installers are produced with the Tauri CLI:
+To build installers:
 
 ```bash
 cargo install tauri-cli --locked
@@ -113,16 +133,12 @@ cargo tauri build
 ```
 
 ### Windows
-
-- Visual Studio Build Tools with the MSVC toolchain
-- WebView2 runtime
-- Release builds set `windows_subsystem = "windows"` so the app does not open a console window
-- Process helpers that must run on Windows use `CREATE_NO_WINDOW`
-- `cargo tauri build` produces NSIS (`.exe`) and MSI installers
+- Visual Studio Build Tools with the MSVC toolchain + WebView2 runtime
+- Release builds set `windows_subsystem = "windows"` and helper processes use `CREATE_NO_WINDOW`
+- `cargo tauri build` produces NSIS (`.exe`) and `.msi` installers
 
 ### Linux
-
-Install the Tauri, WebKit, and audio development packages. On Debian/Ubuntu:
+Install Tauri, WebKit, and audio development packages (Debian/Ubuntu):
 
 ```bash
 sudo apt-get install -y \
@@ -130,32 +146,18 @@ sudo apt-get install -y \
   librsvg2-dev libasound2-dev libpulse-dev
 ```
 
-Runtime needs WebKitGTK 4.1 and a working ALSA, PulseAudio, or PipeWire stack. The companion pet uses a transparent Tauri overlay with software canvas rendering. `cargo tauri build` produces `.deb` and AppImage packages.
+Runtime needs WebKitGTK 4.1 and ALSA, PulseAudio, or PipeWire. `cargo tauri build` produces `.deb` and `.AppImage` packages.
 
 ### macOS
-
-- Xcode Command Line Tools
-- Apple Silicon (`aarch64-apple-darwin`) and Intel (`x86_64-apple-darwin`) are both supported
+- Xcode Command Line Tools (supports both Apple Silicon `aarch64-apple-darwin` and Intel `x86_64-apple-darwin`)
 - Universal binary: `cargo tauri build --target universal-apple-darwin`
-- Microphone access requires the usage description in `Info.plist`; grant Microphone permission when macOS prompts
+- Grant Microphone permission when macOS prompts
 - `cargo tauri build` produces `.app` and `.dmg` bundles
-- Transparent companion windows use the macOS private API flag required by Tauri
 
-## Starter skills
+---
 
-On first launch Barycenter writes three generic skills:
+## Community & License
 
-- `daily-brief.md`
-- `workspace-audit.md`
-- `smart-home-helper.md`
-
-## Community
-
-- Report bugs or request features from **Personality & Models → Community & Feedback**
-- Copy sanitized diagnostics before sharing logs
-- Contribute skills from [community-skills/](community-skills/)
-- See [CONTRIBUTING.md](CONTRIBUTING.md) for local development and pull requests
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+- Report bugs or request features from **Personality & Models → Community & Feedback** (includes sanitized diagnostics copy).
+- Contribute skills in [community-skills/](community-skills/) or see [CONTRIBUTING.md](CONTRIBUTING.md).
+- Licensed under **MIT** (see [LICENSE](LICENSE)).
