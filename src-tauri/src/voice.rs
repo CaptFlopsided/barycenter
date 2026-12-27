@@ -432,6 +432,7 @@ pub fn play_wav_native(wav_bytes: Vec<u8>) -> Result<(), String> {
 }
 
 pub fn stop_speaking() {
+    crate::aec::on_playback_stopped();
     #[cfg(windows)]
     {
         waveout::stop();
@@ -1364,6 +1365,7 @@ mod waveout {
                                 });
                                 let ph: *mut WAVEHDR = &mut *hdr;
                                 if waveOutPrepareHeader(hwo, ph, hsz) == 0 && waveOutWrite(hwo, ph, hsz) == 0 {
+                                    crate::aec::push_playback_pcm(&pcm, info.sample_rate, info.channels, info.bits_per_sample);
                                     IS_SPEAKING.store(true, Ordering::SeqCst);
                                     ever_played = true;
                                     in_flight.push_back(InFlightBuf { _pcm: pcm, hdr });
@@ -1437,6 +1439,7 @@ mod waveout {
                                 });
                                 let ph: *mut WAVEHDR = &mut *hdr;
                                 if waveOutPrepareHeader(hwo, ph, hsz) == 0 && waveOutWrite(hwo, ph, hsz) == 0 {
+                                    crate::aec::push_playback_pcm(&pcm, info.sample_rate, info.channels, info.bits_per_sample);
                                     IS_SPEAKING.store(true, Ordering::SeqCst);
                                     ever_played = true;
                                     in_flight.push_back(InFlightBuf { _pcm: pcm, hdr });
@@ -1515,6 +1518,7 @@ mod waveout {
                     let _ = tx.send(Err("Audio output write failed".to_string()));
                     return;
                 }
+                crate::aec::push_playback_pcm(&pcm, info.sample_rate, info.channels, info.bits_per_sample);
                 IS_SPEAKING.store(true, Ordering::SeqCst);
                 let _ = tx.send(Ok(opened_id));
                 loop {
@@ -1545,6 +1549,7 @@ mod waveout {
         PLAY_GEN.fetch_add(1, Ordering::SeqCst);
         IS_SPEAKING.store(false, Ordering::SeqCst);
         SPEAKING_ENDED_MS.store(epoch_ms(), Ordering::SeqCst);
+        crate::aec::on_playback_stopped();
     }
 }
 

@@ -106,6 +106,19 @@
       </div>
 
       <section id="view-chat" class="view active">
+        <div id="session-bar" class="session-bar">
+          <div class="session-bar-group">
+            <span class="session-pill-label">Session</span>
+            <select id="session-select" class="session-select" title="Switch conversation session"></select>
+            <span class="session-pill-label">Branch</span>
+            <select id="branch-select" class="session-select branch-select" title="Switch active conversation branch"></select>
+          </div>
+          <div class="session-bar-actions">
+            <button id="btn-session-compact" type="button" class="ghost-btn session-btn" title="Compact older turns on this branch into a checkpoint">Compact</button>
+            <button id="btn-session-new" type="button" class="ghost-btn session-btn" title="Start a new JSONL session">+ New</button>
+          </div>
+        </div>
+        <div id="durable-runs-banner" class="durable-banner" style="display:none;"></div>
         <div id="chat-scroll" class="chat-scroll">
           <div id="hero-empty" class="hero-empty">
             <div class="hero-kicker">Endurance Flight Deck</div>
@@ -317,6 +330,28 @@
             <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;" title="When off, the floating companion stays on the primary monitor.">
               <input id="pet-all-monitors-toggle" type="checkbox" checked /> Allow companion on all monitors
             </label>
+            <div class="field pet-scale-field" style="margin-top:12px;">
+              <div class="pet-scale-head">
+                <label for="pet-scale-slider" style="margin:0;">Companion Size / Scale <strong id="pet-scale-label">100%</strong></label>
+                <button type="button" id="btn-pet-scale-reset" class="ghost-btn session-btn" title="Reset companion size to 100%">Reset</button>
+              </div>
+              <input id="pet-scale-slider" type="range" min="50" max="200" step="5" value="100" />
+              <div class="muted" style="font-size:11px;margin-top:4px;">Also works live on the floating companion via Right-Click → Size or Ctrl + Scroll.</div>
+            </div>
+            <div class="field audio-guard-card" style="margin-top:14px;">
+              <label style="margin-bottom:6px;">Audio &amp; Echo Guard</label>
+              <label class="audio-guard-toggle">
+                <input id="speaker-mode-toggle" type="checkbox" checked />
+                <span><strong>Speaker Mode</strong> (no self-interrupt)</span>
+              </label>
+              <label class="audio-guard-toggle">
+                <input id="aec-enabled-toggle" type="checkbox" checked />
+                <span><strong>Echo Cancellation (AEC)</strong> (real-time playback subtraction)</span>
+              </label>
+              <div class="muted" style="font-size:11px;margin-top:4px;line-height:1.4;">
+                Speaker Mode disables mic barge-in while your assistant talks + adds a room-reverb cooldown (best for speakers). Turn Speaker Mode off with AEC on to interrupt mid-sentence on speakers, or turn both off for headphones.
+              </div>
+            </div>
             <button id="btn-save-personality" class="primary-btn" style="margin-top:12px;">Save Personality</button>
             <div id="personality-status" class="status-line"></div>
           </div>
@@ -373,6 +408,8 @@
           <button id="tab-agent-memory" class="ghost-btn active" data-agent-tab="memory">Memory</button>
           <button id="tab-agent-skills" class="ghost-btn" data-agent-tab="skills">Skills</button>
           <button id="tab-agent-jobs" class="ghost-btn" data-agent-tab="jobs">Scheduled Jobs</button>
+          <button id="tab-agent-extensions" class="ghost-btn" data-agent-tab="extensions">Extensions</button>
+          <button id="tab-agent-runs" class="ghost-btn" data-agent-tab="runs">Durable Runs</button>
         </div>
 
         <div id="agent-pane-memory" class="agent-pane active">
@@ -438,6 +475,44 @@
             <textarea id="job-prompt" class="agent-textarea" rows="2" style="margin-top:8px;" placeholder="Prompt Barycenter will run quietly in the background (read-only tools)..."></textarea>
           </div>
           <div id="jobs-list" class="agent-list"></div>
+        </div>
+
+        <div id="agent-pane-extensions" class="agent-pane">
+          <div class="card" style="margin-bottom:14px;">
+            <h3>Hot-Loadable Tool Extensions</h3>
+            <p class="muted" style="margin-bottom:10px;">Self-authored tools saved under your local <code>extensions/</code> folder. Your assistant can also create and hot-load these on the fly in chat.</p>
+            <div class="agent-form-row">
+              <input id="ext-name" class="agent-input" type="text" placeholder="Display Name (e.g. Disk Check)" />
+              <input id="ext-slug" class="agent-input" type="text" placeholder="slug (e.g. disk-check)" style="max-width:190px;" />
+              <select id="ext-kind" class="agent-input" style="max-width:165px;">
+                <option value="command">command</option>
+                <option value="http_local">http_local</option>
+                <option value="prompt_template">prompt_template</option>
+              </select>
+              <input id="ext-timeout" class="agent-input" type="number" min="1" max="60" value="15" style="max-width:84px;" title="Timeout (1..60s)" />
+            </div>
+            <input id="ext-desc" class="agent-input" type="text" style="margin-top:8px;" placeholder="Short description of what this tool does" />
+            <textarea id="ext-payload" class="agent-textarea" rows="3" style="margin-top:8px;" placeholder="Shell/PowerShell command, local URL (http://localhost/...), or prompt template with {{arg}}"></textarea>
+            <div class="agent-form-row" style="margin-top:8px;justify-content:flex-end;">
+              <button id="btn-ext-refresh" type="button" class="ghost-btn">Refresh</button>
+              <button id="btn-ext-save" type="button" class="primary-btn">Save &amp; Hot-Load</button>
+            </div>
+            <div id="ext-test-out" class="status-line" style="white-space:pre-wrap;margin-top:6px;"></div>
+          </div>
+          <div id="extensions-list" class="agent-list"></div>
+        </div>
+
+        <div id="agent-pane-runs" class="agent-pane">
+          <div class="card" style="margin-bottom:14px;">
+            <div class="skills-head">
+              <div>
+                <h3 style="margin:0;">Durable Resumable Runs</h3>
+                <p class="muted" style="margin:4px 0 0;">Checkpointed multi-step runs that survive restarts. Interrupted runs can be resumed cleanly.</p>
+              </div>
+              <button id="btn-runs-refresh" type="button" class="ghost-btn">Refresh</button>
+            </div>
+          </div>
+          <div id="runs-list" class="agent-list"></div>
         </div>
       </section>
 

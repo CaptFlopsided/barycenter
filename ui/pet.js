@@ -730,4 +730,62 @@
   refreshBounds(true);
   setInterval(() => refreshBounds(false), 5000);
   requestAnimationFrame(tick);
+
+  let currentScale = 1.0;
+  const mSpeaker = document.getElementById("m-speaker");
+  const mSizeCycle = document.getElementById("m-size-cycle");
+
+  function syncAudioModeLabel(mode) {
+    if (mSpeaker && mode) {
+      mSpeaker.textContent = "Speaker Mode: " + (mode.speaker_mode ? "On" : "Off");
+    }
+  }
+  function syncScaleLabel(s) {
+    currentScale = Number(s) || 1.0;
+    if (mSizeCycle) {
+      mSizeCycle.textContent = "Size: " + Math.round(currentScale * 100) + "%";
+    }
+  }
+
+  invoke("get_pet_scale").then((s) => { if (s != null) syncScaleLabel(s); }).catch(() => {});
+  invoke("get_audio_mode").then((m) => syncAudioModeLabel(m)).catch(() => {});
+
+  if (mSpeaker) {
+    mSpeaker.addEventListener("click", async () => {
+      menu.classList.remove("open");
+      const cur = await invoke("get_audio_mode").catch(() => null);
+      const next = cur ? !cur.speaker_mode : true;
+      const saved = await invoke("set_audio_mode", { speakerMode: next }).catch(() => null);
+      syncAudioModeLabel(saved);
+      caption = next ? "SPEAKER MODE ON" : "SPEAKER MODE OFF";
+      captionTimer = 1.8;
+    });
+  }
+  if (mSizeCycle) {
+    mSizeCycle.addEventListener("click", async () => {
+      menu.classList.remove("open");
+      const presets = [0.7, 1.0, 1.4, 1.8];
+      const next = presets.find((v) => v > currentScale + 0.05) || presets[0];
+      const applied = await invoke("set_pet_scale", { scale: next }).catch(() => next);
+      syncScaleLabel(applied);
+      caption = "SIZE " + Math.round((applied || next) * 100) + "%";
+      captionTimer = 1.4;
+    });
+  }
+
+  window.addEventListener("wheel", async (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    const step = e.deltaY < 0 ? 0.1 : -0.1;
+    const next = Math.max(0.5, Math.min(2.0, Math.round((currentScale + step) * 100) / 100));
+    const applied = await invoke("set_pet_scale", { scale: next }).catch(() => next);
+    syncScaleLabel(applied);
+    caption = "SIZE " + Math.round((applied || next) * 100) + "%";
+    captionTimer = 1.4;
+  }, { passive: false });
+
+  if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === "function") {
+    window.__TAURI__.event.listen("pet-scale-changed", (ev) => syncScaleLabel(ev.payload)).catch(() => {});
+    window.__TAURI__.event.listen("audio-mode-changed", (ev) => syncAudioModeLabel(ev.payload)).catch(() => {});
+  }
 })();

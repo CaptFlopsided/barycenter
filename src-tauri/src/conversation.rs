@@ -4,6 +4,8 @@ pub const MAX_HISTORY_MESSAGES: usize = 24;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub role: String,
     pub content: String,
     #[serde(default)]
@@ -35,12 +37,38 @@ pub struct ConversationStore {
 
 impl ConversationStore {
     pub fn push(&mut self, role: &str, content: String) {
+        self.push_with_id(role, content, None);
+    }
+
+    pub fn push_with_id(&mut self, role: &str, content: String, id: Option<String>) {
         let ts = chrono::Local::now().format("%H:%M").to_string();
         self.messages.push(ChatMessage {
+            id,
             role: role.to_string(),
             content,
             timestamp: ts,
         });
+        if self.messages.len() > MAX_HISTORY_MESSAGES {
+            let drain_count = self.messages.len() - MAX_HISTORY_MESSAGES;
+            self.messages.drain(0..drain_count);
+        }
+    }
+
+    pub fn sync_from_session_entries(&mut self, entries: &[crate::sessions::SessionEntry]) {
+        self.messages.clear();
+        for e in entries {
+            let role = match e.role.as_str() {
+                "user" | "assistant" | "system" => e.role.as_str(),
+                "checkpoint" => "system",
+                _ => continue,
+            };
+            self.messages.push(ChatMessage {
+                id: Some(e.id.clone()),
+                role: role.to_string(),
+                content: e.content.clone(),
+                timestamp: e.timestamp.clone(),
+            });
+        }
         if self.messages.len() > MAX_HISTORY_MESSAGES {
             let drain_count = self.messages.len() - MAX_HISTORY_MESSAGES;
             self.messages.drain(0..drain_count);

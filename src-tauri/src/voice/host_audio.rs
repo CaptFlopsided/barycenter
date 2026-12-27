@@ -419,6 +419,9 @@ fn fill_u16(data: &mut [u16], channels: usize, queue: &Mutex<VecDeque<f32>>, fin
 pub fn play_wav(wav: Vec<u8>, device_id: i32, volume: f32) -> Result<i32, String> {
     let gen = PLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let (samples, rate) = decode_wav_mono_f32(&wav)?;
+    let vol = clamp_volume(volume);
+    let scaled: Vec<f32> = samples.iter().map(|s| *s * vol).collect();
+    crate::aec::push_playback_f32(&scaled, rate);
     play_samples_blocking(device_id, samples, rate, volume, Some(gen))
 }
 
@@ -507,6 +510,7 @@ pub fn spawn_queue_player(
                         for s in &mut samples {
                             *s *= vol;
                         }
+                        crate::aec::push_playback_f32(&samples, dst_rate);
                         queue.lock().unwrap().extend(samples);
                     }
                 }

@@ -20,22 +20,26 @@ Then:
 
 ## Features
 
-- Token-by-token streaming chat with Markdown, Copy, and Stop
-- Six-step autonomous tool loop
-- Read-only tools run automatically
-- Mutating tools (`run_shell`, `write_file`, `ha_call_service`) pause for inline Approve / Deny
-- Thinking ON/OFF toggle
-- Custom assistant name and wake word
-- Agent Hub for Memory, Skills, and Scheduled Jobs
+- Token-by-token streaming chat with Markdown, Copy, Fork, and Stop
+- **Branching JSONL sessions:** fork any conversation turn into a new branch, switch sessions/branches in the chat bar, rewind, or compact long threads into checkpoints
+- **Hot-loadable self-authored tool extensions:** create `command`, `http_local`, or `prompt_template` tools via chat or **Agent Hub → Extensions** with strict path validation, timeouts, and zero secret exposure
+- **Durable resumable runs:** multi-step tool runs checkpoint automatically and surface an inline recovery banner after restarts with one-click **Resume** or **Dismiss**
+- **Speaker Mode + Real-Time Acoustic Echo Cancellation (AEC):** pure-Rust 256-tap NLMS echo canceller with double-talk detection plus half-duplex Speaker Mode and room-reverb cooldown so voice mode works cleanly on desktop speakers without self-interruption
+- Six-step autonomous tool loop (read-only tools run automatically; mutating tools pause for inline Approve / Deny)
+- Thinking ON/OFF toggle, custom assistant name, and custom wake word
+- Agent Hub for Memory, Skills, Scheduled Jobs, Extensions, and Durable Runs
 - Specialist sub-agents coordinated by the named assistant
 - Safe desktop controls for installed apps, allowlisted URIs, and window focus
 - Hard storage caps:
+  - `sessions/*.jsonl`: 24 sessions, 300 entries, 256 KB per file
+  - `extensions/*.json`: 64 extensions, 16 KB manifest / 32 KB script, 1–60s timeout, 4,000-char output cap
+  - `runs/*.json`: 30 durable runs, 40 steps per run
   - `memory.json`: 500 entries, 500 characters each, oldest-entry eviction, compact JSON
   - `skills/*.md`: 100 skills, 16 KB each
   - `jobs.json`: 50 jobs, 2,000-character prompts, 1,600-character in-place `last_output`, compact JSON
   - `barycenter-ui.log`: 512 KB rotating UI log
 - Optional Home Assistant, speech-to-text, text-to-speech, and screen vision
-- 3D articulated desktop companion on Windows, Linux, and macOS
+- **Scalable 3D articulated desktop companion** (50%–200% live scaling via Settings slider, Right-Click → Size, or Ctrl+Scroll) with multi-monitor floor grounding on Windows, Linux, and macOS
 - Desktop GPU disabled (`--disable-gpu`)
 - Windows builds use a GUI subsystem and `CREATE_NO_WINDOW` so helper processes do not flash consoles
 

@@ -1,15 +1,53 @@
 #[cfg(windows)]
 use rand::Rng;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(windows)]
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+pub const PET_SCALE_MIN: f32 = 0.5;
+pub const PET_SCALE_MAX: f32 = 2.0;
+pub const PET_SCALE_DEFAULT: f32 = 1.0;
+
+pub fn clamp_pet_scale(scale: f32) -> f32 {
+    if !scale.is_finite() {
+        return PET_SCALE_DEFAULT;
+    }
+    (scale.clamp(PET_SCALE_MIN, PET_SCALE_MAX) * 100.0).round() / 100.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScaledPetGeometry {
+    pub scale: f32,
+    pub win_w: i32,
+    pub headroom: i32,
+    pub win_h: i32,
+    pub floor_offset: f64,
+}
+
+pub fn scaled_pet_geometry(scale: f32) -> ScaledPetGeometry {
+    let s = clamp_pet_scale(scale);
+    let robot_w = (184.0 * s).round() as i32;
+    let robot_h = (184.0 * s).round() as i32;
+    let win_w = robot_w.max(128);
+    let headroom = ((26.0 * s).round() as i32).max(26);
+    let win_h = robot_h + headroom;
+    let floor_offset = 160.0 * (s as f64);
+    ScaledPetGeometry {
+        scale: s,
+        win_w,
+        headroom,
+        win_h,
+        floor_offset,
+    }
+}
 
 pub struct PetState {
     pub stay_on_monitor: AtomicBool,
     /// Settings toggle "Allow companion on all monitors" (default on).
     pub allow_all_monitors: AtomicBool,
+    pub scale_bits: AtomicU32,
     pub muted: AtomicBool,
     pub visible: AtomicBool,
     #[cfg(windows)]
@@ -21,11 +59,24 @@ impl Default for PetState {
         Self {
             stay_on_monitor: AtomicBool::new(false),
             allow_all_monitors: AtomicBool::new(true),
+            scale_bits: AtomicU32::new(PET_SCALE_DEFAULT.to_bits()),
             muted: AtomicBool::new(false),
             visible: AtomicBool::new(false),
             #[cfg(windows)]
             native: Mutex::new(None),
         }
+    }
+}
+
+impl PetState {
+    pub fn scale(&self) -> f32 {
+        clamp_pet_scale(f32::from_bits(self.scale_bits.load(Ordering::SeqCst)))
+    }
+
+    pub fn set_scale_atomic(&self, scale: f32) -> f32 {
+        let clamped = clamp_pet_scale(scale);
+        self.scale_bits.store(clamped.to_bits(), Ordering::SeqCst);
+        clamped
     }
 }
 
@@ -38,9 +89,12 @@ pub struct PetBounds {
     pub stay_on_monitor: bool,
     pub muted: bool,
     pub allow_all_monitors: bool,
+    pub pet_scale: f32,
 }
 
 pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> {
+    let scale = state.scale();
+    let geom = scaled_pet_geometry(scale);
     let (mut target_x, mut target_y, mut mon_min_x, mut mon_max_x) = if let Some(main_win) = app.get_webview_window("main") {
         let is_min = main_win.is_minimized().unwrap_or(false);
         let mon_opt = if is_min {
@@ -55,9 +109,9 @@ pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> 
         if let Some(mon) = mon_opt {
             let wa = mon.work_area();
             let min_x = wa.position.x + 12;
-            let max_x = (wa.position.x + (wa.size.width as i32) - 184 - 12).max(min_x);
+            let max_x = (wa.position.x + (wa.size.width as i32) - geom.win_w - 12).max(min_x);
             let sx = (max_x - 80).clamp(min_x, max_x);
-            let fy = wa.position.y + (wa.size.height as i32) - 160;
+            let fy = wa.position.y + (wa.size.height as i32) - geom.floor_offset.round() as i32;
             (sx, fy, min_x, max_x)
         } else {
             (2284, 1232, 12, 2364)
@@ -69,11 +123,11 @@ pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> 
     if !allow_all {
         // Locked to the primary monitor: always appear there.
         if let Some((_, Some(primary))) = Some(tauri_monitors(app)) {
-            let (min_x, max_x) = primary.x_range();
+            let (min_x, max_x) = primary.x_range_scaled(scale);
             mon_min_x = min_x;
             mon_max_x = max_x;
             target_x = (max_x - 80).clamp(min_x, max_x);
-            target_y = primary.floor_y();
+            target_y = primary.floor_y_scaled(scale);
         }
     }
     // Route through the shared capped logger so barycenter-ui.log stays size-bounded.
@@ -97,15 +151,18 @@ pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> 
             *guard = Some(handle);
         }
         if let Some(ref h) = *guard {
+            h.set_scale(scale, false);
             h.show_at(target_x, target_y, mon_min_x, mon_max_x, allow_all);
         }
     }
     #[cfg(not(windows))]
     {
         let win = ensure_overlay_pet_window(app)?;
+        let _ = win.set_size(tauri::LogicalSize::new(geom.win_w as f64, geom.win_h as f64));
         let _ = win.set_always_on_top(true);
         let _ = win.set_position(tauri::PhysicalPosition::new(target_x, target_y));
         win.show().map_err(|e| e.to_string())?;
+        let _ = app.emit("pet-scale-changed", scale);
         enforce_overlay_monitor_mode(app, state);
         let _ = (mon_min_x, mon_max_x);
     }
@@ -150,6 +207,7 @@ pub fn get_pet_bounds(app: &AppHandle, state: &PetState) -> PetBounds {
         stay_on_monitor: state.stay_on_monitor.load(Ordering::SeqCst),
         muted: state.muted.load(Ordering::SeqCst),
         allow_all_monitors: state.allow_all_monitors.load(Ordering::SeqCst),
+        pet_scale: state.scale(),
     };
     #[cfg(not(windows))]
     enforce_overlay_monitor_mode(app, state);
@@ -161,9 +219,10 @@ pub fn get_pet_bounds(app: &AppHandle, state: &PetState) -> PetBounds {
         };
         if let Some(mon) = mon {
             let wa = mon.work_area();
+            let geom = scaled_pet_geometry(bounds.pet_scale);
             bounds.min_x = wa.position.x + 12;
-            bounds.max_x = (wa.position.x + (wa.size.width as i32) - 184 - 12).max(bounds.min_x);
-            bounds.floor_y = wa.position.y + (wa.size.height as i32) - 160;
+            bounds.max_x = (wa.position.x + (wa.size.width as i32) - geom.win_w - 12).max(bounds.min_x);
+            bounds.floor_y = wa.position.y + (wa.size.height as i32) - geom.floor_offset.round() as i32;
         }
         if let Ok(pos) = win.outer_position() {
             bounds.cur_x = pos.x;
@@ -470,6 +529,54 @@ pub fn render_barycenter_frame(
     fx: &FrameFx,
 ) {
     render_barycenter_base(pm, t, state, facing, walk_cycle, wheel_angle, wheel_blend, landing_squash, fx);
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub fn render_barycenter_frame_scaled(
+    pm: &mut tiny_skia::Pixmap,
+    scale: f32,
+    t: f64,
+    state: AnimState,
+    facing: i32,
+    walk_cycle: f64,
+    wheel_angle: f64,
+    wheel_blend: f64,
+    landing_squash: f64,
+    fx: &FrameFx,
+) {
+    let s = clamp_pet_scale(scale);
+    if (s - 1.0).abs() < 0.001 && pm.width() == 184 && pm.height() == 210 {
+        render_barycenter_base(pm, t, state, facing, walk_cycle, wheel_angle, wheel_blend, landing_squash, fx);
+        return;
+    }
+    pm.fill(tiny_skia::Color::TRANSPARENT);
+    let geom = scaled_pet_geometry(s);
+    if let Some(mut base_pm) = tiny_skia::Pixmap::new(184, 210) {
+        let mut fx_robot = fx.clone();
+        fx_robot.caption.clear();
+        fx_robot.caption_alpha = 0.0;
+        render_barycenter_base(
+            &mut base_pm,
+            t,
+            state,
+            facing,
+            walk_cycle,
+            wheel_angle,
+            wheel_blend,
+            landing_squash,
+            &fx_robot,
+        );
+        let tx = (pm.width() as f32 - 184.0 * s) * 0.5;
+        let ty = geom.headroom as f32 - 26.0 * s;
+        let xform = tiny_skia::Transform::from_scale(s, s).post_translate(tx, ty);
+        let paint = tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..Default::default()
+        };
+        pm.draw_pixmap(0, 0, base_pm.as_ref(), &paint, xform, None);
+    }
+    draw_caption(pm, &fx.caption, fx.caption_alpha, t);
 }
 
 
@@ -1038,6 +1145,8 @@ mod win_pet {
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const MK_CONTROL: usize = 0x0008;
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const WM_APP_SHOW: u32 = 0x8001;
     const WM_APP_HIDE: u32 = 0x8002;
@@ -1060,6 +1169,9 @@ mod win_pet {
     const DIB_RGB_COLORS: u32 = 0;
     const BI_RGB: u32 = 0;
     const MF_STRING: u32 = 0x0000;
+    const MF_CHECKED: u32 = 0x0008;
+    const MF_POPUP: u32 = 0x0010;
+    const MF_SEPARATOR: u32 = 0x0800;
     const TPM_RETURNCMD: u32 = 0x0100;
     const TPM_NONOTIFY: u32 = 0x0080;
 
@@ -1272,7 +1384,8 @@ mod win_pet {
         mouse_inside: bool,
         listening: bool,
         pressed: bool,
-        // multi-monitor
+        // scaling & multi-monitor
+        scale: f32,
         allow_all_monitors: bool,
         monitors: Vec<super::MonitorArea>,
         primary: super::MonitorArea,
@@ -1312,6 +1425,7 @@ mod win_pet {
                 mouse_inside: false,
                 listening: false,
                 pressed: false,
+                scale: PET_SCALE_DEFAULT,
                 allow_all_monitors: true,
                 monitors: Vec::new(),
                 primary: super::MonitorArea::new(min_x as i32 - 12, 0, (max_x - min_x) as i32 + 184 + 24, y as i32 + 160),
@@ -1331,16 +1445,42 @@ mod win_pet {
             }
         }
 
+        fn geom(&self) -> ScaledPetGeometry {
+            scaled_pet_geometry(self.scale)
+        }
+
         fn area_for(&self, x: f64, y: f64) -> super::MonitorArea {
-            super::patrol_monitor(&self.monitors, self.primary, x.round() as i32, y.round() as i32, WIN_SIZE, self.allow_all_monitors)
+            let g = self.geom();
+            super::patrol_monitor(&self.monitors, self.primary, x.round() as i32, y.round() as i32, g.win_w, self.allow_all_monitors)
         }
 
         /// Adopt the patrol bounds (and floor) of `area`.
         fn adopt_area(&mut self, area: super::MonitorArea) {
-            let (min_x, max_x) = area.x_range();
+            let (min_x, max_x) = area.x_range_scaled(self.scale);
             self.min_x = min_x as f64;
             self.max_x = max_x as f64;
-            self.floor_y = area.floor_y() as f64;
+            self.floor_y = area.floor_y_scaled(self.scale) as f64;
+        }
+
+        fn set_scale(&mut self, new_scale: f32, announce: bool) {
+            let old_geom = self.geom();
+            let old_cx = self.x + old_geom.win_w as f64 * 0.5;
+            let old_air = (self.floor_y - self.y).max(0.0);
+            self.scale = clamp_pet_scale(new_scale);
+            let new_geom = self.geom();
+            if !self.monitors.is_empty() {
+                let area = self.area_for(self.x, self.y);
+                self.adopt_area(area);
+            } else {
+                let dy = new_geom.floor_offset - old_geom.floor_offset;
+                self.floor_y -= dy;
+            }
+            self.x = old_cx - new_geom.win_w as f64 * 0.5;
+            self.clamp_x();
+            self.y = (self.floor_y - old_air).min(self.floor_y);
+            if announce {
+                self.say(&format!("SIZE {}%", (self.scale * 100.0).round() as i32), 1.4);
+            }
         }
 
         /// Switch monitor mode live (Settings toggle), moving him if needed.
@@ -1639,6 +1779,8 @@ mod win_pet {
         hbm: isize,
         old_obj: isize,
         dib_bits: *mut u8,
+        dib_w: i32,
+        dib_h: i32,
     }
 
     pub struct PetHandle {
@@ -1674,6 +1816,17 @@ mod win_pet {
         pub fn set_allow_all_monitors(&self, allow: bool) {
             let mut s = self.shared.lock().unwrap();
             s.set_allow_all_monitors(allow);
+        }
+
+        pub fn set_scale(&self, scale: f32, announce: bool) {
+            {
+                let mut s = self.shared.lock().unwrap();
+                s.set_scale(scale, announce);
+            }
+            let h = self.hwnd.load(Ordering::SeqCst);
+            if h != 0 {
+                unsafe { PostMessageW(h, WM_APP_DROP, 0, 0); }
+            }
         }
 
         pub fn hide(&self) {
@@ -1754,6 +1907,8 @@ mod win_pet {
                 hbm,
                 old_obj,
                 dib_bits: bits as *mut u8,
+                dib_w: WIN_SIZE,
+                dib_h: WIN_H,
             });
             SetWindowLongPtrW(hwnd, -21, Box::into_raw(ctx) as isize);
             hwnd_clone.store(hwnd, Ordering::SeqCst);
@@ -1768,14 +1923,58 @@ mod win_pet {
         PetHandle { hwnd: hwnd_arc, shared }
     }
 
+    unsafe fn ensure_dib_size(ctx: &mut WindowCtx, w: i32, h: i32) {
+        if w <= 0 || h <= 0 || (ctx.dib_w == w && ctx.dib_h == h) {
+            return;
+        }
+        if let Some(pm) = tiny_skia::Pixmap::new(w as u32, h as u32) {
+            ctx.pixmap = pm;
+        } else {
+            return;
+        }
+        if ctx.hdc_mem == 0 {
+            return;
+        }
+        if ctx.old_obj != 0 {
+            SelectObject(ctx.hdc_mem, ctx.old_obj);
+        }
+        if ctx.hbm != 0 {
+            DeleteObject(ctx.hbm);
+            ctx.hbm = 0;
+        }
+        let bmi = BITMAPINFO {
+            header: BITMAPINFOHEADER {
+                bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                bi_width: w,
+                bi_height: -h,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels: 0, bi_y_pels: 0, bi_clr_used: 0, bi_clr_important: 0,
+            },
+            colors: [0],
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(ctx.hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+        if hbm != 0 {
+            ctx.old_obj = SelectObject(ctx.hdc_mem, hbm);
+            ctx.hbm = hbm;
+            ctx.dib_bits = bits as *mut u8;
+            ctx.dib_w = w;
+            ctx.dib_h = h;
+        }
+    }
+
     unsafe fn paint_layered(hwnd: isize, ctx: &mut WindowCtx) {
-        let (x, y, t, st, facing, wc, wa, wb, sq, fx) = {
+        let (x, y, scale, geom, t, st, facing, wc, wa, wb, sq, fx) = {
             let s = ctx.shared.lock().unwrap();
             if !s.visible { return; }
-            (s.x.round() as i32, s.y.round() as i32, s.phase, s.state, s.facing, s.walk_cycle, s.wheel_angle, s.wheel_blend, s.landing_squash, s.fx())
+            (s.x.round() as i32, s.y.round() as i32, s.scale, s.geom(), s.phase, s.state, s.facing, s.walk_cycle, s.wheel_angle, s.wheel_blend, s.landing_squash, s.fx())
         };
 
-        render_barycenter_frame(&mut ctx.pixmap, t, st, facing, wc, wa, wb, sq, &fx);
+        ensure_dib_size(ctx, geom.win_w, geom.win_h);
+        render_barycenter_frame_scaled(&mut ctx.pixmap, scale, t, st, facing, wc, wa, wb, sq, &fx);
 
         if ctx.hdc_mem == 0 || ctx.hbm == 0 || ctx.dib_bits.is_null() {
             return;
@@ -1789,8 +1988,8 @@ mod win_pet {
             dst[i + 3] = src[i + 3];
         }
         let hdc_screen = GetDC(0);
-        let pt_dst = POINT { x, y: y - HEADROOM };
-        let sz = SIZE { cx: WIN_SIZE, cy: WIN_H };
+        let pt_dst = POINT { x, y: y - geom.headroom };
+        let sz = SIZE { cx: geom.win_w, cy: geom.win_h };
         let pt_src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
             blend_op: AC_SRC_OVER,
@@ -1805,8 +2004,9 @@ mod win_pet {
     /// Cursor curiosity: called each frame with the cursor position (screen coords).
     fn update_cursor(s: &mut Shared, cx: f64, cy: f64, dt: f64) {
         s.hover_cd = (s.hover_cd - dt).max(0.0);
-        let pcx = s.x + WIN_SIZE as f64 * 0.5;
-        let pcy = s.y + 100.0;
+        let geom = s.geom();
+        let pcx = s.x + geom.win_w as f64 * 0.5;
+        let pcy = s.y + 100.0 * (s.scale as f64);
         let dx = cx - pcx;
         let dy = cy - pcy;
         let dist = (dx * dx + dy * dy).sqrt();
@@ -2220,12 +2420,34 @@ mod win_pet {
             WM_RBUTTONUP => {
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
+                let name = crate::identity::current_assistant_name();
                 let menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, 1, wide("Restore Barycenter").as_ptr());
+                AppendMenuW(menu, MF_STRING, 1, wide(&format!("Restore {}", name)).as_ptr());
                 AppendMenuW(menu, MF_STRING, 2, wide("Wave Hello").as_ptr());
                 AppendMenuW(menu, MF_STRING, 3, wide("Pinwheel Roll").as_ptr());
                 AppendMenuW(menu, MF_STRING, 5, wide("Do a trick").as_ptr());
-                AppendMenuW(menu, MF_STRING, 4, wide("Quit Barycenter").as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                let speaker_now = crate::aec::is_speaker_mode();
+                AppendMenuW(
+                    menu,
+                    MF_STRING | if speaker_now { MF_CHECKED } else { 0 },
+                    6,
+                    wide("Speaker Mode (Echo Guard)").as_ptr(),
+                );
+                let size_menu = CreatePopupMenu();
+                let cur_scale = ctx.shared.lock().unwrap().scale;
+                for (id, label, val) in [
+                    (11usize, "Small (70%)", 0.70f32),
+                    (12usize, "Normal (100%)", 1.00f32),
+                    (13usize, "Large (140%)", 1.40f32),
+                    (14usize, "Giant (180%)", 1.80f32),
+                ] {
+                    let checked = if (cur_scale - val).abs() < 0.06 { MF_CHECKED } else { 0 };
+                    AppendMenuW(size_menu, MF_STRING | checked, id, wide(label).as_ptr());
+                }
+                AppendMenuW(menu, MF_POPUP, size_menu as usize, wide("Size").as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                AppendMenuW(menu, MF_STRING, 4, wide(&format!("Quit {}", name)).as_ptr());
                 SetForegroundWindow(hwnd);
                 let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, std::ptr::null());
                 DestroyMenu(menu);
@@ -2247,6 +2469,36 @@ mod win_pet {
                         let mut s = ctx.shared.lock().unwrap();
                         if !s.dragging { s.on_click(); }
                     }
+                    6 => {
+                        let mut cur = crate::aec::get_audio_mode();
+                        cur.speaker_mode = !cur.speaker_mode;
+                        if let Ok(saved) = crate::aec::set_audio_mode(&crate::data_dir(), cur) {
+                            let _ = ctx.app.emit("audio-mode-changed", &saved);
+                            let mut s = ctx.shared.lock().unwrap();
+                            s.say(if saved.speaker_mode { "SPEAKER MODE ON" } else { "SPEAKER MODE OFF" }, 1.8);
+                        }
+                        paint_layered(hwnd, ctx);
+                    }
+                    11 | 12 | 13 | 14 => {
+                        let new_scale = match cmd {
+                            11 => 0.70,
+                            12 => 1.00,
+                            13 => 1.40,
+                            _ => 1.80,
+                        };
+                        let app = ctx.app.clone();
+                        let st = app.state::<crate::AppState>();
+                        let applied = crate::pet::apply_pet_scale(&app, &st.pet, new_scale, true);
+                        let allow_all = st.pet.allow_all_monitors.load(Ordering::SeqCst);
+                        let _ = crate::pet::save_pet_settings(
+                            &crate::data_dir(),
+                            &crate::pet::PetSettings {
+                                pet_allow_all_monitors: allow_all,
+                                pet_scale: applied,
+                            },
+                        );
+                        paint_layered(hwnd, ctx);
+                    }
                     4 => {
                         crate::ALLOW_EXIT.store(true, Ordering::SeqCst);
                         ctx.app.exit(0);
@@ -2254,6 +2506,27 @@ mod win_pet {
                     _ => {}
                 }
                 0
+            }
+            WM_MOUSEWHEEL => {
+                if (wp & MK_CONTROL) != 0 {
+                    let delta = ((wp >> 16) as u16) as i16;
+                    let step = if delta > 0 { 0.10f32 } else { -0.10f32 };
+                    let app = ctx.app.clone();
+                    let st = app.state::<crate::AppState>();
+                    let next = clamp_pet_scale(st.pet.scale() + step);
+                    let applied = crate::pet::apply_pet_scale(&app, &st.pet, next, true);
+                    let allow_all = st.pet.allow_all_monitors.load(Ordering::SeqCst);
+                    let _ = crate::pet::save_pet_settings(
+                        &crate::data_dir(),
+                        &crate::pet::PetSettings {
+                            pet_allow_all_monitors: allow_all,
+                            pet_scale: applied,
+                        },
+                    );
+                    paint_layered(hwnd, ctx);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_DESTROY => {
                 KillTimer(hwnd, TIMER_FRAME);
@@ -2539,9 +2812,21 @@ impl MonitorArea {
         let max_x = (self.right() - PET_W - PET_EDGE).max(min_x);
         (min_x, max_x)
     }
+    /// Smallest and largest companion `x` at a given scale.
+    pub fn x_range_scaled(&self, scale: f32) -> (i32, i32) {
+        let g = scaled_pet_geometry(scale);
+        let min_x = self.x + PET_EDGE;
+        let max_x = (self.right() - g.win_w - PET_EDGE).max(min_x);
+        (min_x, max_x)
+    }
     /// Floor line for the native Windows companion on this monitor.
     pub fn floor_y(&self) -> i32 {
         self.bottom() - PET_FLOOR_OFFSET
+    }
+    /// Scaled floor line so feet stay grounded at any scale.
+    pub fn floor_y_scaled(&self, scale: f32) -> i32 {
+        let g = scaled_pet_geometry(scale);
+        self.bottom() - g.floor_offset.round() as i32
     }
 }
 
@@ -2653,17 +2938,27 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+fn default_pet_scale() -> f32 {
+    PET_SCALE_DEFAULT
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PetSettings {
     /// Let the floating companion be dragged onto, and patrol, every monitor.
     /// Off locks it to the primary monitor.
     #[serde(default = "default_true")]
     pub pet_allow_all_monitors: bool,
+    /// Companion scale multiplier (0.50..=2.00, default 1.00).
+    #[serde(default = "default_pet_scale")]
+    pub pet_scale: f32,
 }
 
 impl Default for PetSettings {
     fn default() -> Self {
-        Self { pet_allow_all_monitors: true }
+        Self {
+            pet_allow_all_monitors: true,
+            pet_scale: PET_SCALE_DEFAULT,
+        }
     }
 }
 
@@ -2672,7 +2967,9 @@ fn settings_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 pub fn parse_pet_settings(json: &str) -> PetSettings {
-    serde_json::from_str::<PetSettings>(json).unwrap_or_default()
+    let mut s = serde_json::from_str::<PetSettings>(json).unwrap_or_default();
+    s.pet_scale = clamp_pet_scale(s.pet_scale);
+    s
 }
 
 pub fn load_pet_settings(data_dir: &std::path::Path) -> PetSettings {
@@ -2682,8 +2979,34 @@ pub fn load_pet_settings(data_dir: &std::path::Path) -> PetSettings {
 }
 
 pub fn save_pet_settings(data_dir: &std::path::Path, settings: &PetSettings) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let _ = std::fs::create_dir_all(data_dir);
+    let normalized = PetSettings {
+        pet_allow_all_monitors: settings.pet_allow_all_monitors,
+        pet_scale: clamp_pet_scale(settings.pet_scale),
+    };
+    let json = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
     std::fs::write(settings_path(data_dir), json).map_err(|e| e.to_string())
+}
+
+/// Apply a new companion scale immediately on Windows (native Win32) or macOS/Linux (WebView).
+pub fn apply_pet_scale(app: &AppHandle, state: &PetState, scale: f32, announce: bool) -> f32 {
+    let clamped = state.set_scale_atomic(scale);
+    #[cfg(windows)]
+    {
+        if let Some(ref h) = *state.native.lock().unwrap_or_else(|e| e.into_inner()) {
+            h.set_scale(clamped, announce);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = announce;
+        if let Some(win) = app.get_webview_window("pet") {
+            let geom = scaled_pet_geometry(clamped);
+            let _ = win.set_size(tauri::LogicalSize::new(geom.win_w as f64, geom.win_h as f64));
+        }
+    }
+    let _ = app.emit("pet-scale-changed", clamped);
+    clamped
 }
 
 /// Collect monitor work areas through Tauri (physical pixels).
@@ -2842,7 +3165,7 @@ mod monitor_tests {
         assert!(parse_pet_settings("{}").pet_allow_all_monitors);
         assert!(parse_pet_settings("not json").pet_allow_all_monitors);
         assert!(!parse_pet_settings(r#"{"pet_allow_all_monitors": false}"#).pet_allow_all_monitors);
-        let off = PetSettings { pet_allow_all_monitors: false };
+        let off = PetSettings { pet_allow_all_monitors: false, pet_scale: PET_SCALE_DEFAULT };
         let json = serde_json::to_string(&off).unwrap();
         assert_eq!(parse_pet_settings(&json), off);
     }
@@ -2852,10 +3175,59 @@ mod monitor_tests {
         let dir = std::env::temp_dir().join(format!("barycenter-pet-settings-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         assert!(load_pet_settings(&dir).pet_allow_all_monitors);
-        save_pet_settings(&dir, &PetSettings { pet_allow_all_monitors: false }).unwrap();
+        save_pet_settings(&dir, &PetSettings { pet_allow_all_monitors: false, pet_scale: PET_SCALE_DEFAULT }).unwrap();
         assert!(!load_pet_settings(&dir).pet_allow_all_monitors);
-        save_pet_settings(&dir, &PetSettings { pet_allow_all_monitors: true }).unwrap();
+        save_pet_settings(&dir, &PetSettings { pet_allow_all_monitors: true, pet_scale: PET_SCALE_DEFAULT }).unwrap();
         assert!(load_pet_settings(&dir).pet_allow_all_monitors);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    #[test]
+    fn pet_scale_clamps_cleanly_and_handles_non_finite() {
+        assert_eq!(clamp_pet_scale(0.1), PET_SCALE_MIN);
+        assert_eq!(clamp_pet_scale(0.5), 0.5);
+        assert_eq!(clamp_pet_scale(1.0), 1.0);
+        assert_eq!(clamp_pet_scale(2.0), 2.0);
+        assert_eq!(clamp_pet_scale(9.9), PET_SCALE_MAX);
+        assert_eq!(clamp_pet_scale(f32::NAN), PET_SCALE_DEFAULT);
+        assert_eq!(clamp_pet_scale(f32::INFINITY), PET_SCALE_DEFAULT);
+    }
+
+    #[test]
+    fn scaled_geometry_preserves_caption_headroom_and_grounding() {
+        let small = scaled_pet_geometry(0.5);
+        assert!(small.win_w >= 128);
+        assert!(small.headroom >= 26);
+        assert_eq!(small.floor_offset, 80.0);
+
+        let normal = scaled_pet_geometry(1.0);
+        assert_eq!(normal.win_w, 184);
+        assert_eq!(normal.win_h, 210);
+        assert_eq!(normal.floor_offset, 160.0);
+
+        let giant = scaled_pet_geometry(2.0);
+        assert_eq!(giant.win_w, 368);
+        assert_eq!(giant.headroom, 52);
+        assert_eq!(giant.floor_offset, 320.0);
+    }
+
+    #[test]
+    fn pet_settings_persists_scale_round_trip() {
+        let dir = std::env::temp_dir().join(format!("barycenter_pet_scale_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = PetSettings {
+            pet_allow_all_monitors: false,
+            pet_scale: 1.45,
+        };
+        save_pet_settings(&dir, &saved).unwrap();
+        let loaded = load_pet_settings(&dir);
+        assert_eq!(loaded, saved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

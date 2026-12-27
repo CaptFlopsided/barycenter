@@ -149,6 +149,8 @@
       if (badge) { badge.textContent = "0"; badge.style.display = "none"; }
       loadJobs();
     }
+    if (currentAgentTab === "extensions") loadExtensions();
+    if (currentAgentTab === "runs") loadDurableRuns();
     syncNavActive("agent");
   }
 
@@ -541,7 +543,7 @@
     stickToBottom = nearBottom($("chat-scroll"));
   }, { passive: true });
 
-  function messageActions(role, text) {
+  function messageActions(role, text, entryId) {
     const bar = document.createElement("div");
     bar.className = "msg-actions";
     const copy = document.createElement("button");
@@ -564,6 +566,15 @@
         speakText(text).finally(() => { voiceEnabled = prev; });
       });
       bar.appendChild(speak);
+    }
+    if (entryId) {
+      const fork = document.createElement("button");
+      fork.type = "button";
+      fork.className = "msg-action";
+      fork.title = "Fork a new conversation branch from this message";
+      fork.textContent = "Fork";
+      fork.addEventListener("click", () => forkFromMessage(entryId));
+      bar.appendChild(fork);
     }
     return bar;
   }
@@ -596,7 +607,7 @@
     else body.textContent = m.content || "";
     div.appendChild(meta);
     div.appendChild(body);
-    if (role !== "system") div.appendChild(messageActions(role, m.content || ""));
+    if (role !== "system") div.appendChild(messageActions(role, m.content || "", m.id));
     return div;
   }
 
@@ -2032,5 +2043,413 @@
       }
     });
   }
+
+
+  // === Branching JSONL Sessions UI ===
+  async function loadSessionState(syncChat = false) {
+    try {
+      const st = await invoke("session_get_state");
+      if (!st) return;
+      const sessSel = $("session-select");
+      if (sessSel) {
+        sessSel.innerHTML = "";
+        for (const s of (st.sessions || [])) {
+          const opt = document.createElement("option");
+          opt.value = s.id;
+          opt.textContent = s.title || s.id;
+          if (s.id === st.session_id) opt.selected = true;
+          sessSel.appendChild(opt);
+        }
+      }
+      const brSel = $("branch-select");
+      if (brSel) {
+        brSel.innerHTML = "";
+        for (const b of (st.branches || [])) {
+          const opt = document.createElement("option");
+          opt.value = b.name;
+          opt.textContent = b.name + " (" + (b.message_count || 0) + ")";
+          if (b.is_active) opt.selected = true;
+          brSel.appendChild(opt);
+        }
+      }
+      if (syncChat) {
+        const msgs = await invoke("get_messages");
+        renderMessages(msgs || []);
+      }
+    } catch (_) {}
+  }
+
+  async function forkFromMessage(entryId) {
+    try {
+      const st = await invoke("session_fork", { entryId, branchName: null });
+      showToast("Forked new branch: " + (st && st.active_branch ? st.active_branch : "branch"));
+      await loadSessionState(true);
+    } catch (e) {
+      showToast("Fork error: " + e);
+    }
+  }
+
+  if ($("session-select")) {
+    $("session-select").addEventListener("change", async () => {
+      const sid = $("session-select").value;
+      if (!sid) return;
+      try {
+        await invoke("session_switch", { sessionId: sid });
+        await loadSessionState(true);
+      } catch (e) { showToast("Switch session error: " + e); }
+    });
+  }
+  if ($("branch-select")) {
+    $("branch-select").addEventListener("change", async () => {
+      const bname = $("branch-select").value;
+      if (!bname) return;
+      try {
+        await invoke("session_switch_branch", { branchName: bname });
+        await loadSessionState(true);
+        showToast("Switched to branch: " + bname);
+      } catch (e) { showToast("Switch branch error: " + e); }
+    });
+  }
+  if ($("btn-session-new")) {
+    $("btn-session-new").addEventListener("click", async () => {
+      try {
+        await invoke("session_new", { title: null });
+        await loadSessionState(true);
+        showToast("Started fresh session");
+      } catch (e) { showToast("New session error: " + e); }
+    });
+  }
+  if ($("btn-session-compact")) {
+    $("btn-session-compact").addEventListener("click", async () => {
+      try {
+        await invoke("session_compact", { keepRecent: 6 });
+        await loadSessionState(true);
+        showToast("Compacted active branch");
+      } catch (e) { showToast("Compact error: " + e); }
+    });
+  }
+
+  // === Hot-Loadable Extensions UI ===
+  async function loadExtensions() {
+    const list = $("extensions-list");
+    if (!list) return;
+    try {
+      const exts = await invoke("extensions_list") || [];
+      if (!exts.length) {
+        list.innerHTML = '<div class="muted" style="padding:10px;">No extensions yet. Create one above or ask Barycenter in chat to build a tool extension.</div>';
+        return;
+      }
+      list.innerHTML = "";
+      for (const ext of exts) {
+        const card = document.createElement("div");
+        card.className = "ext-card";
+        const meta = document.createElement("div");
+        meta.className = "ext-meta";
+        meta.innerHTML =
+          '<div><strong>' + escapeHtml(ext.name) + '</strong> <code style="font-size:11px;">ext:' + escapeHtml(ext.slug) + '</code> ' +
+          '<span class="status-pill ' + (ext.enabled ? "enabled" : "") + '">' + (ext.enabled ? "enabled" : "disabled") + '</span> ' +
+          '<span class="status-pill">' + escapeHtml(ext.kind) + '</span></div>' +
+          '<div class="muted" style="font-size:12px;">' + escapeHtml(ext.description) + '</div>';
+        const acts = document.createElement("div");
+        acts.className = "ext-actions";
+
+        const btnToggle = document.createElement("button");
+        btnToggle.type = "button";
+        btnToggle.className = "ghost-btn session-btn";
+        btnToggle.textContent = ext.enabled ? "Disable" : "Enable";
+        btnToggle.addEventListener("click", async () => {
+          try {
+            await invoke("extensions_toggle", { slug: ext.slug, enabled: !ext.enabled });
+            loadExtensions();
+          } catch (e) { showToast("Toggle error: " + e); }
+        });
+
+        const btnTest = document.createElement("button");
+        btnTest.type = "button";
+        btnTest.className = "ghost-btn session-btn";
+        btnTest.textContent = "Test";
+        btnTest.addEventListener("click", async () => {
+          const outEl = $("ext-test-out");
+          if (outEl) outEl.textContent = "Running ext:" + ext.slug + "...";
+          try {
+            const res = await invoke("extensions_test", { slug: ext.slug, args: {} });
+            if (outEl) outEl.textContent = "ext:" + ext.slug + " => " + (res || "(empty output)");
+          } catch (e) {
+            if (outEl) outEl.textContent = "ext:" + ext.slug + " error: " + e;
+          }
+        });
+
+        const btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "ghost-btn session-btn";
+        btnDel.textContent = "Delete";
+        btnDel.addEventListener("click", async () => {
+          try {
+            await invoke("extensions_delete", { slug: ext.slug });
+            showToast("Deleted extension: " + ext.slug);
+            loadExtensions();
+          } catch (e) { showToast("Delete error: " + e); }
+        });
+
+        acts.appendChild(btnToggle);
+        acts.appendChild(btnTest);
+        acts.appendChild(btnDel);
+        card.appendChild(meta);
+        card.appendChild(acts);
+        list.appendChild(card);
+      }
+    } catch (e) {
+      list.innerHTML = '<div class="muted">Failed to load extensions: ' + escapeHtml(String(e)) + '</div>';
+    }
+  }
+
+  if ($("btn-ext-refresh")) $("btn-ext-refresh").addEventListener("click", loadExtensions);
+  if ($("btn-ext-save")) {
+    $("btn-ext-save").addEventListener("click", async () => {
+      const name = ($("ext-name") && $("ext-name").value.trim()) || "";
+      const slug = ($("ext-slug") && $("ext-slug").value.trim().toLowerCase()) || "";
+      const kind = ($("ext-kind") && $("ext-kind").value) || "command";
+      const description = ($("ext-desc") && $("ext-desc").value.trim()) || "";
+      const payload = ($("ext-payload") && $("ext-payload").value.trim()) || "";
+      const timeout_secs = parseInt(($("ext-timeout") && $("ext-timeout").value) || "15", 10) || 15;
+      if (!name || !slug || !description || !payload) {
+        return showToast("Fill in name, slug, description, and command/URL/template.");
+      }
+      const input = {
+        name,
+        slug,
+        description,
+        enabled: true,
+        kind,
+        parameters: [],
+        command: kind === "command" ? payload : null,
+        script: null,
+        script_ext: null,
+        url: kind === "http_local" ? payload : null,
+        method: kind === "http_local" ? "GET" : null,
+        template: kind === "prompt_template" ? payload : null,
+        timeout_secs,
+        author: "user",
+      };
+      try {
+        const saved = await invoke("extensions_save", { input });
+        showToast("Hot-loaded extension: ext:" + saved.slug);
+        if ($("ext-name")) $("ext-name").value = "";
+        if ($("ext-slug")) $("ext-slug").value = "";
+        if ($("ext-desc")) $("ext-desc").value = "";
+        if ($("ext-payload")) $("ext-payload").value = "";
+        loadExtensions();
+      } catch (e) { showToast("Save extension error: " + e); }
+    });
+  }
+
+  // === Durable Resumable Runs UI ===
+  async function loadDurableRuns() {
+    try {
+      const [recoverable, all] = await Promise.all([
+        invoke("durable_runs_recoverable"),
+        invoke("durable_runs_list"),
+      ]);
+      const banner = $("durable-runs-banner");
+      if (banner) {
+        if (recoverable && recoverable.length > 0) {
+          banner.style.display = "flex";
+          banner.innerHTML = "";
+          for (const r of recoverable.slice(0, 3)) {
+            const row = document.createElement("div");
+            row.className = "durable-banner-row";
+            const info = document.createElement("div");
+            info.innerHTML =
+              '<span class="status-pill ' + escapeHtml(r.status) + '">' + escapeHtml(r.status) + '</span> ' +
+              '<strong>' + escapeHtml(r.goal) + '</strong> ' +
+              '<span class="muted">(' + (r.steps ? r.steps.length : 0) + ' step(s))</span>';
+            const acts = document.createElement("div");
+            acts.className = "durable-banner-actions";
+            const btnRes = document.createElement("button");
+            btnRes.type = "button";
+            btnRes.className = "primary-btn session-btn";
+            btnRes.textContent = "Resume";
+            btnRes.addEventListener("click", async () => {
+              showToast("Resuming run " + r.run_id + "...");
+              try {
+                const reply = await invoke("durable_runs_resume", { runId: r.run_id });
+                if (reply && reply.messages) renderMessages(reply.messages);
+                await loadSessionState(false);
+                await loadDurableRuns();
+              } catch (e) { showToast("Resume error: " + e); }
+            });
+            const btnDis = document.createElement("button");
+            btnDis.type = "button";
+            btnDis.className = "ghost-btn session-btn";
+            btnDis.textContent = "Dismiss";
+            btnDis.addEventListener("click", async () => {
+              try {
+                await invoke("durable_runs_dismiss", { runId: r.run_id });
+                await loadDurableRuns();
+              } catch (e) { showToast("Dismiss error: " + e); }
+            });
+            acts.appendChild(btnRes);
+            acts.appendChild(btnDis);
+            row.appendChild(info);
+            row.appendChild(acts);
+            banner.appendChild(row);
+          }
+        } else {
+          banner.style.display = "none";
+          banner.innerHTML = "";
+        }
+      }
+
+      const list = $("runs-list");
+      if (list) {
+        if (!all || !all.length) {
+          list.innerHTML = '<div class="muted" style="padding:10px;">No durable runs recorded yet. Multi-step tool runs checkpoint automatically.</div>';
+        } else {
+          list.innerHTML = "";
+          for (const r of all) {
+            const card = document.createElement("div");
+            card.className = "run-card";
+            const meta = document.createElement("div");
+            meta.className = "run-meta";
+            meta.innerHTML =
+              '<div><span class="status-pill ' + escapeHtml(r.status) + '">' + escapeHtml(r.status) + '</span> ' +
+              '<strong>' + escapeHtml(r.goal) + '</strong></div>' +
+              '<div class="muted" style="font-size:11.5px;">' + escapeHtml(r.run_id) + ' · ' + (r.steps ? r.steps.length : 0) + ' step(s)' +
+              (r.next_step ? ' · Next: ' + escapeHtml(r.next_step) : '') + '</div>';
+            const acts = document.createElement("div");
+            acts.className = "run-actions";
+            if (r.status === "interrupted" || r.status === "waiting") {
+              const bRes = document.createElement("button");
+              bRes.type = "button";
+              bRes.className = "primary-btn session-btn";
+              bRes.textContent = "Resume";
+              bRes.addEventListener("click", async () => {
+                switchView("chat");
+                try {
+                  const reply = await invoke("durable_runs_resume", { runId: r.run_id });
+                  if (reply && reply.messages) renderMessages(reply.messages);
+                  await loadSessionState(false);
+                  await loadDurableRuns();
+                } catch (e) { showToast("Resume error: " + e); }
+              });
+              acts.appendChild(bRes);
+            }
+            const bDel = document.createElement("button");
+            bDel.type = "button";
+            bDel.className = "ghost-btn session-btn";
+            bDel.textContent = "Delete";
+            bDel.addEventListener("click", async () => {
+              try {
+                await invoke("durable_runs_delete", { runId: r.run_id });
+                loadDurableRuns();
+              } catch (e) { showToast("Delete run error: " + e); }
+            });
+            acts.appendChild(bDel);
+            card.appendChild(meta);
+            card.appendChild(acts);
+            list.appendChild(card);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  if ($("btn-runs-refresh")) $("btn-runs-refresh").addEventListener("click", loadDurableRuns);
+
+  // Hook Agent Hub subtabs to refresh Extensions & Durable Runs when opened
+  document.querySelectorAll("[data-agent-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.getAttribute("data-agent-tab");
+      if (tab === "extensions") loadExtensions();
+      if (tab === "runs") loadDurableRuns();
+    });
+  });
+
+  // === Scalable Desktop Barycenter Robot Settings ===
+  function syncPetScaleUi(scale) {
+    const pct = Math.round(Math.max(0.5, Math.min(2.0, Number(scale) || 1.0)) * 100);
+    if ($("pet-scale-slider")) $("pet-scale-slider").value = String(pct);
+    if ($("pet-scale-label")) $("pet-scale-label").textContent = pct + "%";
+  }
+  async function loadPetScale() {
+    try {
+      const s = await invoke("get_pet_scale");
+      if (typeof s === "number") syncPetScaleUi(s);
+    } catch (_) {}
+  }
+  if ($("pet-scale-slider")) {
+    $("pet-scale-slider").addEventListener("input", () => {
+      if ($("pet-scale-label")) $("pet-scale-label").textContent = $("pet-scale-slider").value + "%";
+    });
+    $("pet-scale-slider").addEventListener("change", async () => {
+      const scale = Number($("pet-scale-slider").value) / 100;
+      try {
+        const applied = await invoke("set_pet_scale", { scale });
+        syncPetScaleUi(applied);
+        showToast("Barycenter size set to " + Math.round(applied * 100) + "%");
+      } catch (e) { showToast("Scale error: " + e); }
+    });
+  }
+  if ($("btn-pet-scale-reset")) {
+    $("btn-pet-scale-reset").addEventListener("click", async () => {
+      try {
+        const applied = await invoke("set_pet_scale", { scale: 1.0 });
+        syncPetScaleUi(applied);
+        showToast("Barycenter size reset to 100%");
+      } catch (e) { showToast("Reset scale error: " + e); }
+    });
+  }
+  // === Audio Mode (Speaker Mode & Real-Time AEC) ===
+  function syncAudioModeUi(cfg) {
+    if (!cfg) return;
+    if ($("speaker-mode-toggle")) $("speaker-mode-toggle").checked = !!cfg.speaker_mode;
+    if ($("aec-enabled-toggle")) $("aec-enabled-toggle").checked = !!cfg.aec_enabled;
+  }
+  async function loadAudioMode() {
+    try {
+      const cfg = await invoke("get_audio_mode");
+      syncAudioModeUi(cfg);
+    } catch (_) {}
+  }
+  if ($("speaker-mode-toggle")) {
+    $("speaker-mode-toggle").addEventListener("change", async () => {
+      const speakerMode = $("speaker-mode-toggle").checked;
+      try {
+        const saved = await invoke("set_audio_mode", { speakerMode });
+        syncAudioModeUi(saved);
+        showToast(saved.speaker_mode ? "Speaker Mode ON (no self-interrupt)" : "Speaker Mode OFF (barge-in active)");
+      } catch (e) { showToast("Audio mode error: " + e); }
+    });
+  }
+  if ($("aec-enabled-toggle")) {
+    $("aec-enabled-toggle").addEventListener("change", async () => {
+      const aecEnabled = $("aec-enabled-toggle").checked;
+      try {
+        const saved = await invoke("set_audio_mode", { aecEnabled });
+        syncAudioModeUi(saved);
+        showToast(saved.aec_enabled ? "Echo Cancellation (AEC) ON" : "Echo Cancellation (AEC) OFF");
+      } catch (e) { showToast("AEC toggle error: " + e); }
+    });
+  }
+
+  if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === "function") {
+    window.__TAURI__.event.listen("pet-scale-changed", (e) => {
+      if (e && typeof e.payload === "number") syncPetScaleUi(e.payload);
+    });
+    window.__TAURI__.event.listen("audio-mode-changed", (e) => {
+      if (e && e.payload) syncAudioModeUi(e.payload);
+    });
+    window.__TAURI__.event.listen("chat-stream-done", () => {
+      loadSessionState(false);
+      loadDurableRuns();
+    });
+  }
+
+  // Initial load for Pi patterns + Pet scale + Audio mode
+  loadSessionState(false);
+  loadExtensions();
+  loadDurableRuns();
+  loadPetScale();
+  loadAudioMode();
+
 
 })();

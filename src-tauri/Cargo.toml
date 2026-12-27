@@ -1,6 +1,6 @@
 [package]
 name = "barycenter"
-version = "0.1.0"
+version = "0.2.0"
 description = "Barycenter — Native Rust + Tauri v2 desktop assistant with a 3D companion"
 authors = ["Barycenter contributors"]
 edition = "2021"
@@ -13,7 +13,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["macos-private-api"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 base64 = "0.22"
 open = "5"

@@ -67,7 +67,7 @@ impl ApprovalManager {
 pub fn is_mutating_tool(name: &str) -> bool {
     matches!(
         name,
-        "run_shell" | "write_file" | "ha_call_service" | "launch_app" | "open_uri" | "focus_window"
+        "run_shell" | "write_file" | "ha_call_service" | "launch_app" | "open_uri" | "focus_window" | "delete_extension"
     )
 }
 
@@ -93,6 +93,12 @@ Available read-only tools (run automatically):
 - list_installed_apps: {{}}
 - list_windows: {{}}
 - delegate_to_subagent: {{"name": "Research", "task": "..."}}
+- create_extension: {{"name": "Disk Check", "slug": "disk-check", "description": "Check free space", "kind": "command", "command": "df -h", "timeout_secs": 15}} (also supports kind "http_local" with "url" or "prompt_template" with "template"; hot-loads immediately)
+- list_extensions: {{}}
+- toggle_extension: {{"slug": "disk-check", "enabled": true}}
+- list_durable_runs: {{}}
+- checkpoint_run: {{"run_id": "run_...", "next_step": "...", "context_summary": "...", "status": "waiting"}}
+- dismiss_durable_run: {{"run_id": "run_..."}}
 Available action tools (pause and ask the user for Approve/Deny confirmation):
 - run_shell: {{"command": "...", "cwd": "optional dir"}}
 - write_file: {{"path": "...", "content": "..."}}
@@ -100,6 +106,7 @@ Available action tools (pause and ask the user for Approve/Deny confirmation):
 - launch_app: {{"name": "discord|chrome|wow|..."}}
 - open_uri: {{"uri": "https://...", "prefer_app": true}}
 - focus_window: {{"title": "..."}}
+- delete_extension: {{"slug": "disk-check"}}
 After tool results arrive, synthesize a concise, helpful final answer without repeating raw JSON."#
     )
 }
@@ -270,6 +277,23 @@ fn summarize_tool_call(tc: &ToolCall) -> (String, String) {
         "fleet_status" => ("Probe local services".to_string(), "Probing configured services".to_string()),
         "list_installed_apps" => ("List installed apps".to_string(), "Scanning installed applications".to_string()),
         "list_windows" => ("List open windows".to_string(), "Enumerating visible windows".to_string()),
+        "create_extension" => {
+            let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("extension");
+            (format!("Create extension {}", slug), args.to_string())
+        }
+        "list_extensions" => ("List tool extensions".to_string(), String::new()),
+        "toggle_extension" => {
+            let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("extension");
+            (format!("Toggle extension {}", slug), args.to_string())
+        }
+        "delete_extension" => {
+            let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("extension");
+            (format!("Delete extension {}", slug), args.to_string())
+        }
+        "list_durable_runs" => ("List durable runs".to_string(), String::new()),
+        "checkpoint_run" => ("Checkpoint durable run".to_string(), args.to_string()),
+        "dismiss_durable_run" => ("Dismiss durable run".to_string(), args.to_string()),
+        n if n.starts_with("ext:") => (format!("Run extension {}", n.trim_start_matches("ext:")), args.to_string()),
         "delegate_to_subagent" => {
             let n = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
             (format!("Delegate to {}", n), format!("Sub-agent: {}", n))
@@ -608,7 +632,107 @@ async fn execute_tool_inner(
                 .ok_or_else(|| "Missing 'entity_id'".to_string())?;
             tools::ha_call_service(data_dir, domain, service, entity_id).await
         }
-        other => Err(format!("Unknown tool: {}", other)),
+        "create_extension" => {
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let description = args.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let kind = match args.get("kind").and_then(|v| v.as_str()).unwrap_or("command") {
+                "http_local" => crate::extensions::ExtensionKind::HttpLocal,
+                "prompt_template" => crate::extensions::ExtensionKind::PromptTemplate,
+                _ => crate::extensions::ExtensionKind::Command,
+            };
+            let parameters: Vec<crate::extensions::ExtensionParam> = args
+                .get("parameters")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let input = crate::extensions::SaveExtensionInput {
+                name,
+                slug,
+                description,
+                enabled: args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                kind,
+                parameters,
+                command: args.get("command").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                script_body: args.get("script_body").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                script_ext: args.get("script_ext").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                url: args.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                method: args.get("method").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                template: args.get("template").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                timeout_secs: args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(crate::extensions::DEFAULT_TIMEOUT_SECS),
+                author: crate::extensions::ExtensionAuthor::Barycenter,
+            };
+            let saved = crate::extensions::save_extension(data_dir, input)?;
+            Ok(format!("Hot-loaded extension '{}' (ext:{}). Ready to call immediately.", saved.name, saved.slug))
+        }
+        "list_extensions" => {
+            let exts = crate::extensions::list_extensions(data_dir);
+            if exts.is_empty() {
+                Ok("No tool extensions installed yet.".to_string())
+            } else {
+                let lines = exts
+                    .iter()
+                    .map(|e| format!("- ext:{} [{}] ({:?}): {}", e.slug, if e.enabled { "enabled" } else { "disabled" }, e.kind, e.description))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(cap_output(lines, 3200))
+            }
+        }
+        "toggle_extension" => {
+            let slug = args.get("slug").and_then(|v| v.as_str()).ok_or_else(|| "Missing 'slug'".to_string())?;
+            let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let ext = crate::extensions::toggle_extension(data_dir, slug, enabled)?;
+            Ok(format!("Extension '{}' is now {}.", ext.slug, if ext.enabled { "enabled" } else { "disabled" }))
+        }
+        "delete_extension" => {
+            let slug = args.get("slug").and_then(|v| v.as_str()).ok_or_else(|| "Missing 'slug'".to_string())?;
+            let removed = crate::extensions::delete_extension(data_dir, slug)?;
+            if removed {
+                Ok(format!("Deleted extension '{}'.", slug))
+            } else {
+                Ok(format!("Extension '{}' did not exist.", slug))
+            }
+        }
+        "list_durable_runs" => {
+            let runs = crate::durable_runs::list_runs(data_dir);
+            if runs.is_empty() {
+                Ok("No durable runs recorded.".to_string())
+            } else {
+                let lines = runs
+                    .iter()
+                    .take(15)
+                    .map(|r| format!("- {} [{:?}] ({} steps): {}", r.run_id, r.status, r.steps.len(), r.goal))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(cap_output(lines, 3200))
+            }
+        }
+        "checkpoint_run" => {
+            let run_id = args.get("run_id").and_then(|v| v.as_str()).ok_or_else(|| "Missing 'run_id'".to_string())?;
+            let status = match args.get("status").and_then(|v| v.as_str()).unwrap_or("waiting") {
+                "running" => crate::durable_runs::RunStatus::Running,
+                "completed" => crate::durable_runs::RunStatus::Completed,
+                "failed" => crate::durable_runs::RunStatus::Failed,
+                "interrupted" => crate::durable_runs::RunStatus::Interrupted,
+                _ => crate::durable_runs::RunStatus::Waiting,
+            };
+            let next_step = args.get("next_step").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let note = args.get("context_summary").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let r = crate::durable_runs::update_status(data_dir, run_id, status, next_step, note)?;
+            Ok(format!("Checkpointed {} as {:?}.", r.run_id, r.status))
+        }
+        "dismiss_durable_run" => {
+            let run_id = args.get("run_id").and_then(|v| v.as_str()).ok_or_else(|| "Missing 'run_id'".to_string())?;
+            let r = crate::durable_runs::dismiss_run(data_dir, run_id)?;
+            Ok(format!("Dismissed durable run {}.", r.run_id))
+        }
+        other => {
+            let slug = other.strip_prefix("ext:").unwrap_or(other);
+            if crate::extensions::get_extension(data_dir, slug).is_ok() {
+                crate::extensions::execute_extension(data_dir, other, args).await
+            } else {
+                Err(format!("Unknown tool: {}", other))
+            }
+        }
     }
 }
 
@@ -661,8 +785,33 @@ where
 {
     let mut used_search = false;
     let mut steps = 0usize;
+    let mut active_run_id: Option<String> = None;
+    let run_goal: String = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .unwrap_or("Multi-step agent run")
+        .to_string();
+    let base_system_prompt = messages.first().and_then(|m| {
+        if m.get("role").and_then(|r| r.as_str()) == Some("system") {
+            m.get("content").and_then(|c| c.as_str()).map(|s| s.to_string())
+        } else {
+            None
+        }
+    });
 
     for step in 0..=MAX_AGENT_STEPS {
+        if let Some(ref base_sys) = base_system_prompt {
+            let refreshed = if let Some(ext_block) = crate::extensions::prompt_block(data_dir) {
+                format!("{}\n\n{}", base_sys, ext_block)
+            } else {
+                base_sys.clone()
+            };
+            if let Some(first) = messages.first_mut() {
+                first["content"] = serde_json::Value::String(refreshed);
+            }
+        }
         if cancel.load(Ordering::SeqCst) {
             return Ok(AgentTurnOutcome {
                 text: String::new(),
@@ -687,6 +836,15 @@ where
         }
 
         if outcome.cancelled {
+            if let Some(ref rid) = active_run_id {
+                let _ = crate::durable_runs::update_status(
+                    data_dir,
+                    rid,
+                    crate::durable_runs::RunStatus::Interrupted,
+                    Some("Resume interrupted turn".to_string()),
+                    None,
+                );
+            }
             return Ok(AgentTurnOutcome {
                 text: strip_tool_calls(&outcome.text),
                 cancelled: true,
@@ -697,6 +855,15 @@ where
 
         let calls = parse_tool_calls(&outcome.text);
         if calls.is_empty() || step == MAX_AGENT_STEPS {
+            if let Some(ref rid) = active_run_id {
+                let _ = crate::durable_runs::update_status(
+                    data_dir,
+                    rid,
+                    crate::durable_runs::RunStatus::Completed,
+                    None,
+                    Some(cap_output(strip_tool_calls(&outcome.text), 600)),
+                );
+            }
             return Ok(AgentTurnOutcome {
                 text: strip_tool_calls(&outcome.text),
                 cancelled: false,
@@ -721,6 +888,12 @@ where
                 });
             }
             steps += 1;
+            if active_run_id.is_none() {
+                let prov = Some(llm.load_config().active_provider);
+                if let Ok(run) = crate::durable_runs::start_run(data_dir, &run_goal, prov) {
+                    active_run_id = Some(run.run_id);
+                }
+            }
             if tc.name == "web_search" {
                 used_search = true;
             }
@@ -797,6 +970,9 @@ where
                             summary: summary.clone(),
                         },
                     );
+                    if let Some(ref rid) = active_run_id {
+                        let _ = crate::durable_runs::record_step(data_dir, rid, &tc.name, &summary, "done", None);
+                    }
                     tool_results.push(format!("[Tool result: {}]\n{}", tc.name, out));
                 }
                 Err(err) => {
@@ -809,6 +985,9 @@ where
                             summary: format!("{} — {}", summary, err),
                         },
                     );
+                    if let Some(ref rid) = active_run_id {
+                        let _ = crate::durable_runs::record_step(data_dir, rid, &tc.name, &format!("{} — {}", summary, err), "error", None);
+                    }
                     tool_results.push(format!("[Tool error: {}]\n{}", tc.name, err));
                 }
             }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod aec;
 mod agent;
 mod autostart;
 mod coding_tools;
@@ -7,6 +8,8 @@ mod connect_apps;
 mod conversation;
 mod desktop_control;
 mod diagnostics;
+mod durable_runs;
+mod extensions;
 mod handsfree;
 mod identity;
 mod integrations;
@@ -17,6 +20,7 @@ mod pet;
 mod setup_detect;
 mod subagents;
 mod scheduler;
+mod sessions;
 mod skills;
 mod speech;
 mod tools;
@@ -46,6 +50,7 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
 
 pub struct AppState {
     conversation: Mutex<ConversationStore>,
+    sessions: Mutex<sessions::SessionStore>,
     pub llm: LlmRouter,
     pub memory: memory::MemoryStore,
     pub scheduler: scheduler::SchedulerStore,
@@ -525,6 +530,7 @@ fn get_messages(state: State<AppState>) -> Vec<ChatMessage> {
 fn clear_chat(state: State<AppState>) -> Vec<ChatMessage> {
     let mut guard = state.conversation.lock().unwrap();
     guard.clear();
+    let _ = state.sessions.lock().unwrap().new_session(None);
     Vec::new()
 }
 
@@ -541,8 +547,9 @@ async fn send_chat(state: State<'_, AppState>, prompt: String) -> Result<ChatRep
 
     let mut used_search = false;
     {
+        let entry_id = state.sessions.lock().unwrap().append_message("user", &trimmed).ok().map(|e| e.id);
         let mut guard = state.conversation.lock().unwrap();
-        guard.push("user", trimmed.clone());
+        guard.push_with_id("user", trimmed.clone(), entry_id);
     }
 
     if let Some(ha_summary) = tools::maybe_handle_ha_context(&data_dir(), &trimmed).await {
@@ -576,8 +583,9 @@ async fn send_chat(state: State<'_, AppState>, prompt: String) -> Result<ChatRep
     let speech_text = speech::safe_line(&reply_text, discretion);
 
     let messages = {
+        let entry_id = state.sessions.lock().unwrap().append_message("assistant", &reply_text).ok().map(|e| e.id);
         let mut guard = state.conversation.lock().unwrap();
-        guard.push("assistant", reply_text.clone());
+        guard.push_with_id("assistant", reply_text.clone(), entry_id);
         guard.messages.clone()
     };
 
@@ -644,8 +652,9 @@ async fn send_chat_stream_inner(
     let turn_start = std::time::Instant::now();
     let mut used_search = false;
     {
+        let entry_id = state.sessions.lock().unwrap().append_message("user", &trimmed).ok().map(|e| e.id);
         let mut guard = state.conversation.lock().unwrap();
-        guard.push("user", trimmed.clone());
+        guard.push_with_id("user", trimmed.clone(), entry_id);
     }
 
     if let Some(ha_summary) = tools::maybe_handle_ha_context(&data_dir(), &trimmed).await {
@@ -761,9 +770,14 @@ async fn send_chat_stream_inner(
     let reply_text = outcome.text;
     let speech_text = speech::safe_line(&reply_text, discretion);
     let messages = {
+        let entry_id = if !reply_text.trim().is_empty() {
+            state.sessions.lock().unwrap().append_message("assistant", &reply_text).ok().map(|e| e.id)
+        } else {
+            None
+        };
         let mut guard = state.conversation.lock().unwrap();
         if !reply_text.trim().is_empty() {
-            guard.push("assistant", reply_text.clone());
+            guard.push_with_id("assistant", reply_text.clone(), entry_id);
         }
         guard.messages.clone()
     };
@@ -936,9 +950,266 @@ fn get_pet_allow_all_monitors(state: State<AppState>) -> bool {
 /// pet_settings.json and applied to the live companion immediately.
 #[tauri::command]
 fn set_pet_allow_all_monitors(app: AppHandle, state: State<AppState>, enabled: bool) -> Result<bool, String> {
-    pet::save_pet_settings(&data_dir(), &pet::PetSettings { pet_allow_all_monitors: enabled })?;
+    let scale = state.pet.scale();
+    pet::save_pet_settings(
+        &data_dir(),
+        &pet::PetSettings {
+            pet_allow_all_monitors: enabled,
+            pet_scale: scale,
+        },
+    )?;
     pet::apply_allow_all_monitors(&app, &state.pet, enabled);
     Ok(enabled)
+}
+
+#[tauri::command]
+fn get_pet_scale(state: State<AppState>) -> f32 {
+    state.pet.scale()
+}
+
+#[tauri::command]
+fn set_pet_scale(app: AppHandle, state: State<AppState>, scale: f32) -> Result<f32, String> {
+    let applied = pet::apply_pet_scale(&app, &state.pet, scale, true);
+    let allow_all = state.pet.allow_all_monitors.load(Ordering::SeqCst);
+    pet::save_pet_settings(
+        &data_dir(),
+        &pet::PetSettings {
+            pet_allow_all_monitors: allow_all,
+            pet_scale: applied,
+        },
+    )?;
+    Ok(applied)
+}
+
+// === Audio Mode & Real-Time Echo Cancellation (AEC) commands ===
+
+#[tauri::command]
+fn get_audio_mode() -> aec::AudioModeSettings {
+    aec::get_audio_mode()
+}
+
+#[tauri::command]
+fn set_audio_mode(
+    app: AppHandle,
+    speaker_mode: Option<bool>,
+    aec_enabled: Option<bool>,
+    speaker_cooldown_ms: Option<u64>,
+) -> Result<aec::AudioModeSettings, String> {
+    let mut cur = aec::get_audio_mode();
+    if let Some(v) = speaker_mode {
+        cur.speaker_mode = v;
+    }
+    if let Some(v) = aec_enabled {
+        cur.aec_enabled = v;
+    }
+    if let Some(v) = speaker_cooldown_ms {
+        cur.speaker_cooldown_ms = v;
+    }
+    let saved = aec::set_audio_mode(&data_dir(), cur)?;
+    let _ = app.emit("audio-mode-changed", &saved);
+    Ok(saved)
+}
+
+// === Branching JSONL Session commands ===
+
+#[tauri::command]
+fn session_get_state(state: State<AppState>) -> sessions::SessionStateView {
+    state.sessions.lock().unwrap().state_view()
+}
+
+#[tauri::command]
+fn session_fork(
+    state: State<AppState>,
+    entry_id: String,
+    branch_name: Option<String>,
+) -> Result<sessions::SessionStateView, String> {
+    let view = state
+        .sessions
+        .lock()
+        .unwrap()
+        .fork_from(&entry_id, branch_name.as_deref())?;
+    state
+        .conversation
+        .lock()
+        .unwrap()
+        .sync_from_session_entries(&view.entries);
+    Ok(view)
+}
+
+#[tauri::command]
+fn session_switch_branch(
+    state: State<AppState>,
+    branch_name: String,
+) -> Result<sessions::SessionStateView, String> {
+    let view = state.sessions.lock().unwrap().switch_branch(&branch_name)?;
+    state
+        .conversation
+        .lock()
+        .unwrap()
+        .sync_from_session_entries(&view.entries);
+    Ok(view)
+}
+
+#[tauri::command]
+fn session_rewind(
+    state: State<AppState>,
+    entry_id: String,
+) -> Result<sessions::SessionStateView, String> {
+    let view = state.sessions.lock().unwrap().rewind_to(&entry_id)?;
+    state
+        .conversation
+        .lock()
+        .unwrap()
+        .sync_from_session_entries(&view.entries);
+    Ok(view)
+}
+
+#[tauri::command]
+fn session_compact(
+    state: State<AppState>,
+    keep_recent: Option<usize>,
+) -> Result<sessions::SessionStateView, String> {
+    let view = state
+        .sessions
+        .lock()
+        .unwrap()
+        .compact_active_branch(keep_recent.unwrap_or(sessions::DEFAULT_KEEP_RECENT))?;
+    state
+        .conversation
+        .lock()
+        .unwrap()
+        .sync_from_session_entries(&view.entries);
+    Ok(view)
+}
+
+#[tauri::command]
+fn session_new(
+    state: State<AppState>,
+    title: Option<String>,
+) -> Result<sessions::SessionStateView, String> {
+    let view = state.sessions.lock().unwrap().new_session(title.as_deref())?;
+    state
+        .conversation
+        .lock()
+        .unwrap()
+        .sync_from_session_entries(&view.entries);
+    Ok(view)
+}
+
+#[tauri::command]
+fn session_switch(
+    state: State<AppState>,
+    session_id: String,
+) -> Result<sessions::SessionStateView, String> {
+    let view = state.sessions.lock().unwrap().switch_session(&session_id)?;
+    state
+        .conversation
+        .lock()
+        .unwrap()
+        .sync_from_session_entries(&view.entries);
+    Ok(view)
+}
+
+// === Hot-Loadable Tool Extension commands ===
+
+#[tauri::command]
+fn extensions_list() -> Vec<extensions::ToolExtension> {
+    extensions::list_extensions(&data_dir())
+}
+
+#[tauri::command]
+fn extensions_save(input: extensions::SaveExtensionInput) -> Result<extensions::ToolExtension, String> {
+    extensions::save_extension(&data_dir(), input)
+}
+
+#[tauri::command]
+fn extensions_toggle(slug: String, enabled: bool) -> Result<extensions::ToolExtension, String> {
+    extensions::toggle_extension(&data_dir(), &slug, enabled)
+}
+
+#[tauri::command]
+fn extensions_delete(slug: String) -> Result<bool, String> {
+    extensions::delete_extension(&data_dir(), &slug)
+}
+
+#[tauri::command]
+async fn extensions_test(
+    slug: String,
+    args: Option<serde_json::Value>,
+) -> Result<String, String> {
+    let payload = args.unwrap_or_else(|| serde_json::json!({}));
+    extensions::execute_extension(&data_dir(), &slug, &payload).await
+}
+
+// === Durable Resumable Run commands ===
+
+#[tauri::command]
+fn durable_runs_list() -> Vec<durable_runs::DurableRun> {
+    durable_runs::list_runs(&data_dir())
+}
+
+#[tauri::command]
+fn durable_runs_recoverable() -> Vec<durable_runs::DurableRun> {
+    durable_runs::list_recoverable_runs(&data_dir())
+}
+
+#[tauri::command]
+async fn durable_runs_resume(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<ChatReply, String> {
+    let dir = data_dir();
+    let run = durable_runs::get_run(&dir, &run_id)?;
+    let prompt = durable_runs::build_resume_prompt(&run);
+    let _ = durable_runs::update_status(
+        &dir,
+        &run_id,
+        durable_runs::RunStatus::Running,
+        Some("Resuming run".to_string()),
+        None,
+    );
+    let res = run_chat_stream(&app, &state, prompt, "resume", false, None).await;
+    match &res {
+        Ok(reply) if !reply.cancelled => {
+            let _ = durable_runs::update_status(
+                &dir,
+                &run_id,
+                durable_runs::RunStatus::Completed,
+                None,
+                None,
+            );
+        }
+        Ok(_) => {
+            let _ = durable_runs::update_status(
+                &dir,
+                &run_id,
+                durable_runs::RunStatus::Interrupted,
+                Some("Resume cancelled turn".to_string()),
+                None,
+            );
+        }
+        Err(e) => {
+            let _ = durable_runs::update_status(
+                &dir,
+                &run_id,
+                durable_runs::RunStatus::Failed,
+                None,
+                Some(e.clone()),
+            );
+        }
+    }
+    res
+}
+
+#[tauri::command]
+fn durable_runs_dismiss(run_id: String) -> Result<durable_runs::DurableRun, String> {
+    durable_runs::dismiss_run(&data_dir(), &run_id)
+}
+
+#[tauri::command]
+fn durable_runs_delete(run_id: String) -> Result<bool, String> {
+    durable_runs::delete_run(&data_dir(), &run_id)
 }
 
 #[tauri::command]
@@ -965,19 +1236,27 @@ fn main() {
     let dir = data_dir();
     voice::load_voice_config(&dir);
     voice::load_audio_output_config(&dir);
+    aec::load_audio_mode(&dir);
+    let _ = durable_runs::recover_interrupted_runs(&dir);
     skills::ensure_starter_skills(&dir);
     let identity = identity::load_identity(&dir);
     handsfree::set_wake_word(&identity.wake_word);
     let llm = LlmRouter::new(dir.clone());
     let memory = memory::MemoryStore::new(dir.clone());
-    let scheduler = scheduler::SchedulerStore::new(dir);
+    let scheduler = scheduler::SchedulerStore::new(dir.clone());
+    let sessions_store = sessions::SessionStore::load_or_init(dir.clone());
+    let mut conv_store = ConversationStore::default();
+    conv_store.sync_from_session_entries(&sessions_store.state_view().entries);
+    let pet_settings = pet::load_pet_settings(&dir);
     let pet_state = PetState::default();
     pet_state.allow_all_monitors.store(
-        pet::load_pet_settings(&data_dir()).pet_allow_all_monitors,
+        pet_settings.pet_allow_all_monitors,
         Ordering::SeqCst,
     );
+    pet_state.set_scale_atomic(pet_settings.pet_scale);
     let app_state = AppState {
-        conversation: Mutex::new(ConversationStore::default()),
+        conversation: Mutex::new(conv_store),
+        sessions: Mutex::new(sessions_store),
         llm,
         memory,
         scheduler,
@@ -1111,6 +1390,27 @@ fn main() {
             toggle_pet_stay,
             get_pet_allow_all_monitors,
             set_pet_allow_all_monitors,
+            get_pet_scale,
+            set_pet_scale,
+            get_audio_mode,
+            set_audio_mode,
+            session_get_state,
+            session_fork,
+            session_switch_branch,
+            session_rewind,
+            session_compact,
+            session_new,
+            session_switch,
+            extensions_list,
+            extensions_save,
+            extensions_toggle,
+            extensions_delete,
+            extensions_test,
+            durable_runs_list,
+            durable_runs_recoverable,
+            durable_runs_resume,
+            durable_runs_dismiss,
+            durable_runs_delete,
             toggle_pet_mute,
             quit_app,
         ])

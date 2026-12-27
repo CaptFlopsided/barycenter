@@ -17,10 +17,8 @@ jobs:
         include:
           - platform: windows-latest
             args: ""
-          - platform: macos-latest
-            args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
+          - platform: macos-14
+            args: "--target universal-apple-darwin"
           - platform: ubuntu-22.04
             args: ""
     runs-on: ${{ matrix.platform }}
@@ -40,7 +38,7 @@ jobs:
             patchelf
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.platform == 'macos-14' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -51,7 +49,7 @@ jobs:
           projectPath: src-tauri
           tagName: ${{ github.ref_name }}
           releaseName: Barycenter ${{ github.ref_name }}
-          releaseBody: Installers for Windows, macOS, and Linux. No Rust toolchain is required to run Barycenter.
-          releaseDraft: true
+          releaseBody: "Installers for Windows (.msi/.exe), macOS Universal (.dmg), and Linux (.AppImage/.deb). Includes branching JSONL sessions, hot-loadable self-authored tool extensions, durable resumable runs, scalable 3D desktop companion, and Speaker Mode + real-time Acoustic Echo Cancellation (AEC). No Rust toolchain is required."
+          releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

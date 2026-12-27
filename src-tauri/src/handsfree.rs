@@ -620,6 +620,8 @@ pub fn start_handsfree_service(app: AppHandle) {
     let busy_cap = busy;
     std::thread::spawn(move || {
         let mut vad = AdaptiveVad::new();
+        let mut aec = crate::aec::AecProcessor::new();
+        let mut clean_chunk: Vec<i16> = Vec::with_capacity(CHUNK_SAMPLES);
         let mut last_level_emit = Instant::now();
         let mut barge_streak: usize = 0;
         let mut barge_buf: VecDeque<Vec<i16>> = VecDeque::with_capacity(BARGE_RING_CHUNKS + 1);
@@ -637,9 +639,17 @@ pub fn start_handsfree_service(app: AppHandle) {
             log_hf(&format!("HANDSFREE_STARTED mic={}", mic_id));
             emit_state(&app_cap, true, "standby", &standby_label(), false);
 
-            #[cfg(windows)]
-            let res = hf_winmm::run_capture_session(mic_id, gen, |chunk| {
-                let rms = crate::voice::compute_rms(chunk);
+            let mut handle_chunk = |chunk: &[i16]| {
+                let speaker_mode = crate::aec::is_speaker_mode();
+                let aec_enabled = crate::aec::is_aec_enabled();
+
+                let (active_chunk, rms, aec_res): (&[i16], f32, crate::aec::AecFrameResult) = if aec_enabled {
+                    let r = aec.process_live_chunk(chunk, &mut clean_chunk);
+                    (&clean_chunk, r.clean_rms, r)
+                } else {
+                    (chunk, crate::voice::compute_rms(chunk), crate::aec::AecFrameResult::default())
+                };
+
                 if last_level_emit.elapsed() >= Duration::from_millis(90) {
                     last_level_emit = Instant::now();
                     let pet_vis = app_cap.state::<crate::AppState>().pet.visible.load(Ordering::Relaxed);
@@ -648,15 +658,28 @@ pub fn start_handsfree_service(app: AppHandle) {
                     }
                 }
 
-                // Echo guard + smooth barge-in with 350ms pre-buffer while Barycenter is speaking
+                // Speaker Mode (half-duplex mic gating) + AEC-assisted barge-in while speaking
                 if crate::voice::is_speaking() {
                     vad.reset();
                     barge_in_capture = false;
+                    if speaker_mode {
+                        barge_buf.clear();
+                        barge_streak = 0;
+                        return;
+                    }
                     if barge_buf.len() >= BARGE_RING_CHUNKS {
                         barge_buf.pop_front();
                     }
-                    barge_buf.push_back(chunk.to_vec());
-                    if rms > BARGE_IN_RMS {
+                    barge_buf.push_back(active_chunk.to_vec());
+                    let barge_hit = if aec_enabled {
+                        aec_res.clean_rms > BARGE_IN_RMS
+                            && (aec_res.far_rms < 0.01
+                                || (aec_res.double_talk
+                                    && aec_res.clean_rms > (aec_res.echo_rms * 0.40).max(BARGE_IN_RMS)))
+                    } else {
+                        rms > BARGE_IN_RMS
+                    };
+                    if barge_hit {
                         barge_streak += 1;
                         if barge_streak >= BARGE_IN_STREAK {
                             crate::CHAT_CANCEL.store(true, Ordering::SeqCst);
@@ -677,9 +700,14 @@ pub fn start_handsfree_service(app: AppHandle) {
                     barge_buf.clear();
                 }
 
-                // Post-speech reverb cooldown & ignore while LLM is busy (bypassed during active barge-in capture)
+                // Post-speech reverb cooldown (extended in Speaker Mode) & ignore while LLM is busy
+                let cooldown_ms = if speaker_mode {
+                    crate::aec::speaker_cooldown_ms()
+                } else {
+                    POST_SPEECH_COOLDOWN_MS
+                };
                 if !barge_in_capture
-                    && (crate::voice::speaking_ended_ms_ago() < POST_SPEECH_COOLDOWN_MS
+                    && (crate::voice::speaking_ended_ms_ago() < cooldown_ms
                         || busy_cap.load(Ordering::SeqCst))
                 {
                     vad.reset();
@@ -701,7 +729,7 @@ pub fn start_handsfree_service(app: AppHandle) {
                 }
 
                 let was_speech = vad.is_recording_speech();
-                if let Some(utt) = vad.push_chunk(chunk) {
+                if let Some(utt) = vad.push_chunk(active_chunk) {
                     barge_in_capture = false;
                     let _ = utt_tx.try_send(utt);
                 } else if !vad.is_recording_speech() {
@@ -709,78 +737,13 @@ pub fn start_handsfree_service(app: AppHandle) {
                 } else if !was_speech && vad.is_recording_speech() {
                     emit_state(&app_cap, true, "listening", "Listening...", in_conv);
                 }
-            });
+            };
+
+            #[cfg(windows)]
+            let res = hf_winmm::run_capture_session(mic_id, gen, &mut handle_chunk);
 
             #[cfg(not(windows))]
-            let res = crate::voice::capture_handsfree_chunks(mic_id, gen, |chunk| {
-                let rms = crate::voice::compute_rms(chunk);
-                if last_level_emit.elapsed() >= Duration::from_millis(90) {
-                    last_level_emit = Instant::now();
-                    let pet_vis = app_cap.state::<crate::AppState>().pet.visible.load(Ordering::Relaxed);
-                    if !pet_vis {
-                        let _ = app_cap.emit("handsfree-level", rms);
-                    }
-                }
-
-                if crate::voice::is_speaking() {
-                    vad.reset();
-                    barge_in_capture = false;
-                    if barge_buf.len() >= BARGE_RING_CHUNKS {
-                        barge_buf.pop_front();
-                    }
-                    barge_buf.push_back(chunk.to_vec());
-                    if rms > BARGE_IN_RMS {
-                        barge_streak += 1;
-                        if barge_streak >= BARGE_IN_STREAK {
-                            crate::CHAT_CANCEL.store(true, Ordering::SeqCst);
-                            crate::voice::stop_speaking();
-                            vad.seed_barge_in(&barge_buf);
-                            barge_buf.clear();
-                            barge_streak = 0;
-                            barge_in_capture = true;
-                            emit_state(&app_cap, true, "listening", "Listening...", true);
-                        }
-                    } else {
-                        barge_streak = 0;
-                    }
-                    return;
-                }
-                barge_streak = 0;
-                if !barge_buf.is_empty() {
-                    barge_buf.clear();
-                }
-
-                if !barge_in_capture
-                    && (crate::voice::speaking_ended_ms_ago() < POST_SPEECH_COOLDOWN_MS
-                        || busy_cap.load(Ordering::SeqCst))
-                {
-                    vad.reset();
-                    return;
-                }
-
-                let mut in_conv = false;
-                {
-                    let mut g = conv_cap.lock().unwrap();
-                    if let Some(until) = *g {
-                        if Instant::now() < until {
-                            in_conv = true;
-                        } else {
-                            *g = None;
-                            emit_state(&app_cap, true, "standby", &standby_label(), false);
-                        }
-                    }
-                }
-
-                let was_speech = vad.is_recording_speech();
-                if let Some(utt) = vad.push_chunk(chunk) {
-                    barge_in_capture = false;
-                    let _ = utt_tx.try_send(utt);
-                } else if !vad.is_recording_speech() {
-                    barge_in_capture = false;
-                } else if !was_speech && vad.is_recording_speech() {
-                    emit_state(&app_cap, true, "listening", "Listening...", in_conv);
-                }
-            });
+            let res = crate::voice::capture_handsfree_chunks(mic_id, gen, &mut handle_chunk);
 
             if let Err(e) = res {
                 log_hf(&format!("HANDSFREE_MIC_ERR {}", e));
