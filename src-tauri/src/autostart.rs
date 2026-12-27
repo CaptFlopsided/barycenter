@@ -27,6 +27,7 @@ pub fn launch_agent_plist(exe: &Path) -> String {
     )
 }
 
+#[cfg(any(test, target_os = "linux"))]
 pub fn desktop_entry(exe: &Path) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Barycenter\nExec={}\nX-GNOME-Autostart-enabled=true\n",
@@ -43,6 +44,7 @@ fn xml_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn desktop_exec_escape(value: &str) -> String {
     if value.contains(' ') {
         format!("\"{}\"", value.replace('"', "\\\""))
@@ -58,6 +60,7 @@ pub fn macos_plist_path(home: &Path) -> PathBuf {
         .join(format!("{}.plist", AUTOSTART_ID))
 }
 
+#[cfg(any(test, target_os = "linux"))]
 pub fn linux_desktop_path(home: &Path) -> PathBuf {
     home.join(".config")
         .join("autostart")
@@ -68,6 +71,7 @@ fn current_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| e.to_string())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn home_dir() -> Result<PathBuf, String> {
     std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -78,11 +82,11 @@ fn home_dir() -> Result<PathBuf, String> {
 pub fn get_autostart() -> Result<bool, String> {
     #[cfg(windows)]
     {
-        return windows_get();
+        windows_get()
     }
     #[cfg(target_os = "macos")]
     {
-        return Ok(macos_plist_path(&home_dir()?).exists());
+        Ok(macos_plist_path(&home_dir()?).exists())
     }
     #[cfg(target_os = "linux")]
     {
@@ -99,7 +103,7 @@ pub fn set_autostart(enabled: bool) -> Result<bool, String> {
     #[cfg(windows)]
     {
         windows_set(enabled, &exe)?;
-        return Ok(enabled);
+        Ok(enabled)
     }
     #[cfg(target_os = "macos")]
     {
@@ -112,7 +116,7 @@ pub fn set_autostart(enabled: bool) -> Result<bool, String> {
         } else if path.exists() {
             std::fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
-        return Ok(enabled);
+        Ok(enabled)
     }
     #[cfg(target_os = "linux")]
     {

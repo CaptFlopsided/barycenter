@@ -515,7 +515,7 @@ fn fill_circle(pm: &mut tiny_skia::Pixmap, cx: f32, cy: f32, r: f32, color: tiny
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 #[allow(clippy::too_many_arguments)]
 pub fn render_barycenter_frame(
     pm: &mut tiny_skia::Pixmap,
@@ -2479,7 +2479,7 @@ mod win_pet {
                         }
                         paint_layered(hwnd, ctx);
                     }
-                    11 | 12 | 13 | 14 => {
+                    11..=14 => {
                         let new_scale = match cmd {
                             11 => 0.70,
                             12 => 1.00,

@@ -21,11 +21,11 @@ fn hidden_command(program: &str) -> Command {
 pub fn os_voice_available() -> bool {
     #[cfg(windows)]
     {
-        return true;
+        true
     }
     #[cfg(target_os = "macos")]
     {
-        return hidden_command("say").arg("-v").arg("?").status().map(|s| s.success()).unwrap_or(true);
+        hidden_command("say").arg("-v").arg("?").status().map(|s| s.success()).unwrap_or(true)
     }
     #[cfg(target_os = "linux")]
     {
@@ -73,7 +73,7 @@ pub fn speak_os_voice(text: &str) -> Result<(), String> {
         if status.success() {
             return Ok(());
         }
-        return Err("Windows voice playback failed".to_string());
+        Err("Windows voice playback failed".to_string())
     }
     #[cfg(target_os = "macos")]
     {
@@ -84,7 +84,7 @@ pub fn speak_os_voice(text: &str) -> Result<(), String> {
         if status.success() {
             return Ok(());
         }
-        return Err("macOS say failed".to_string());
+        Err("macOS say failed".to_string())
     }
     #[cfg(target_os = "linux")]
     {

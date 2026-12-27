@@ -726,7 +726,10 @@ mod tests {
                 enabled: true,
                 kind: ExtensionKind::Command,
                 parameters: vec![],
+                #[cfg(windows)]
                 command: Some("'A' * 6000".into()),
+                #[cfg(not(windows))]
+                command: Some("printf 'A%.0s' $(seq 1 6000)".into()),
                 script: None,
                 script_ext: None,
                 url: None,
@@ -753,7 +756,10 @@ mod tests {
                 enabled: true,
                 kind: ExtensionKind::Command,
                 parameters: vec![],
+                #[cfg(windows)]
                 command: Some("Start-Sleep -Seconds 5".into()),
+                #[cfg(not(windows))]
+                command: Some("sleep 5".into()),
                 script: None,
                 script_ext: None,
                 url: None,

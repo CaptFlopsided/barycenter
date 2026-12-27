@@ -1,12 +1,9 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Command;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Stdio;
 
 const MAX_LISTED_APPS: usize = 200;
 const ALLOWED_SCHEMES: &[&str] = &[
@@ -274,14 +271,13 @@ pub fn find_app_in(apps: &[InstalledApp], query: &str) -> Option<InstalledApp> {
         .cloned()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn spawn_detached(program: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Failed to launch {}: {}", program, e))
@@ -334,7 +330,7 @@ pub fn open_uri(uri: &str, prefer_app: bool) -> Result<String, String> {
 pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
     #[cfg(windows)]
     {
-        return win_list_windows();
+        win_list_windows()
     }
     #[cfg(target_os = "macos")]
     {

@@ -306,6 +306,7 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> HandsFreeStatus {
     get_status()
 }
 
+#[cfg(not(windows))]
 pub fn handsfree_capture_active(gen: u64) -> bool {
     HF_ENABLED.load(Ordering::SeqCst)
         && !HF_MANUAL_YIELD.load(Ordering::SeqCst)
