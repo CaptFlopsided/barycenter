@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "barycenter": {
+      "type": "http",
+      "url": "http://127.0.0.1:17321/mcp",
+      "headers": {
+        "Authorization": "Bearer ${BARYCENTER_BRIDGE_TOKEN}"
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+# Add under mcpServers: in ~/.continue/config.yaml
+mcpServers:
+  - name: Barycenter
+    command: node
+    args:
+      - /path/to/barycenter/integrations/mcp/barycenter-mcp-stdio.mjs

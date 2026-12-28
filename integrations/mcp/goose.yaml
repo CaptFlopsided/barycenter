@@ -1,0 +1,9 @@
+# Add under extensions: in ~/.config/goose/config.yaml
+extensions:
+  barycenter:
+    name: Barycenter
+    type: stdio
+    cmd: node
+    args:
+      - /path/to/barycenter/integrations/mcp/barycenter-mcp-stdio.mjs
+    enabled: true

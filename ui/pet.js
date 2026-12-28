@@ -787,5 +787,58 @@
   if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === "function") {
     window.__TAURI__.event.listen("pet-scale-changed", (ev) => syncScaleLabel(ev.payload)).catch(() => {});
     window.__TAURI__.event.listen("audio-mode-changed", (ev) => syncAudioModeLabel(ev.payload)).catch(() => {});
+    window.__TAURI__.event.listen("harness-status", (ev) => {
+      const p = ev && ev.payload;
+      if (!p) return;
+      if (p.status === "busy") {
+        startTrick(State.SCAN);
+        caption = (p.label || "WORKING").toUpperCase().slice(0, 28);
+        captionTimer = 4.0;
+      } else if (p.status === "needs-attention") {
+        startTrick(State.HOP);
+        caption = (p.label || "ATTENTION").toUpperCase().slice(0, 28);
+        captionTimer = 6.0;
+      } else {
+        animState = State.IDLE;
+        caption = (p.label || "READY").toUpperCase().slice(0, 28);
+        captionTimer = 2.5;
+      }
+    }).catch(() => {});
+    window.__TAURI__.event.listen("harness-notify", (ev) => {
+      const p = ev && ev.payload;
+      if (!p || !p.message) return;
+      caption = String(p.message).slice(0, 32);
+      captionTimer = Math.max(2, Math.min(12, Number(p.duration_sec) || 5));
+      if (p.level === "error" || p.level === "warning") startTrick(State.HOP);
+      else startTrick(State.WAVE);
+    }).catch(() => {});
+    const approvalBar = document.getElementById("pet-approval-bar");
+    const approvalText = document.getElementById("pet-approval-text");
+    const approveBtn = document.getElementById("pet-approve-btn");
+    const denyBtn = document.getElementById("pet-deny-btn");
+    let pendingApprovalId = null;
+    async function finishPetApproval(approved) {
+      if (!pendingApprovalId) return;
+      const id = pendingApprovalId;
+      pendingApprovalId = null;
+      if (approvalBar) approvalBar.classList.remove("open");
+      try {
+        await invoke("approve_tool_call", { id, approved });
+      } catch (_) {}
+      caption = approved ? "APPROVED" : "DENIED";
+      captionTimer = 2.0;
+    }
+    if (approveBtn) approveBtn.addEventListener("click", () => finishPetApproval(true));
+    if (denyBtn) denyBtn.addEventListener("click", () => finishPetApproval(false));
+    window.__TAURI__.event.listen("agent-approval-request", (ev) => {
+      const req = ev && ev.payload;
+      if (!req || !req.id || !approvalBar || !approvalText) return;
+      pendingApprovalId = req.id;
+      approvalText.textContent = req.summary || req.tool || "Permission requested";
+      approvalBar.classList.add("open");
+      startTrick(State.HOP);
+      caption = "APPROVAL?";
+      captionTimer = 8.0;
+    }).catch(() => {});
   }
 })();

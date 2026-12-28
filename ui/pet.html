@@ -47,6 +47,45 @@
     }
     #ctx-menu button:hover { background: #262F3E; }
     #ctx-menu button.danger { color: #F06A6A; }
+    #pet-approval-bar {
+      position: fixed;
+      left: 6px;
+      right: 6px;
+      bottom: 6px;
+      background: rgba(15, 19, 25, 0.96);
+      border: 1px solid #4A6FA5;
+      border-radius: 10px;
+      padding: 6px 8px;
+      display: none;
+      flex-direction: column;
+      gap: 5px;
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65);
+      z-index: 110;
+      color: #E8ECF2;
+      font-size: 11px;
+    }
+    #pet-approval-bar.open { display: flex; }
+    #pet-approval-text {
+      line-height: 1.25;
+      max-height: 44px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .pet-approval-actions {
+      display: flex;
+      gap: 6px;
+    }
+    .pet-approval-actions button {
+      flex: 1;
+      border: none;
+      border-radius: 6px;
+      padding: 4px 6px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #pet-approve-btn { background: #2D7A4E; color: #fff; }
+    #pet-deny-btn { background: #8A3333; color: #fff; }
   </style>
 </head>
 <body>
@@ -61,6 +100,13 @@
     <button id="m-speaker">Speaker Mode: On</button>
     <button id="m-size-cycle">Size: 100%</button>
     <button id="m-quit" class="danger">Quit Barycenter</button>
+  </div>
+  <div id="pet-approval-bar" role="dialog" aria-label="Approval requested">
+    <div id="pet-approval-text">Approval requested</div>
+    <div class="pet-approval-actions">
+      <button id="pet-approve-btn" type="button">Approve</button>
+      <button id="pet-deny-btn" type="button">Deny</button>
+    </div>
   </div>
   <script src="pet.js"></script>
 </body>

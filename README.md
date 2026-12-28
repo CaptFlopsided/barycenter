@@ -172,3 +172,13 @@ Runtime needs WebKitGTK 4.1 and ALSA, PulseAudio, or PipeWire. `cargo tauri buil
 - Report bugs or request features from **Personality & Models → Community & Feedback** (includes sanitized diagnostics copy).
 - Contribute skills in [community-skills/](community-skills/) or see [CONTRIBUTING.md](CONTRIBUTING.md).
 - Licensed under **MIT** (see [LICENSE](LICENSE)).
+
+## Coding Harness Bridge (OpenCode, Pi, & MCP)
+
+Barycenter can act as a local companion plugin for open-source coding harnesses — sharing your persistent memory, project notes, local TTS voice, floating companion animations, and approval popups with **OpenCode**, **Pi (`pi-mono`)**, **Codex CLI**, **Claude Code**, **Goose**, **Cline / Roo Code**, **Continue**, and any other MCP-capable client.
+
+- **Off by default** — toggle it on in **Settings → Coding Harness Bridge (MCP & Plugins)**.
+- **Loopback only** — binds strictly to `127.0.0.1` (default port `17321`) and rejects non-loopback `Host` headers.
+- **Token-authenticated** — every request requires the random bearer token stored in your app data directory (`harness_bridge.token`).
+- **Privacy-first** — hidden and off-the-record chats are never included in `session_search` or `memory_recall`, and write tools (`memory_remember`, `project_save`) follow your existing approval / auto-approve rules.
+- **Ready-to-use adapters** — see [`integrations/`](./integrations/README.md) for the OpenCode plugin, Pi extension, zero-dependency stdio MCP shim, and paste-ready configs.

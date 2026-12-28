@@ -12,6 +12,7 @@ mod diagnostics;
 mod durable_runs;
 mod extensions;
 mod handsfree;
+mod harness_bridge;
 mod identity;
 mod integrations;
 mod llm;
@@ -61,6 +62,7 @@ pub struct AppState {
     pub scheduler: scheduler::SchedulerStore,
     pub approvals: agent::ApprovalManager,
     pub pet: PetState,
+    pub harness_bridge: harness_bridge::HarnessBridgeManager,
 }
 
 #[derive(Debug, Serialize)]
@@ -1719,6 +1721,40 @@ fn durable_runs_delete(run_id: String) -> Result<bool, String> {
     durable_runs::delete_run(&data_dir(), &run_id)
 }
 
+// === Local Coding Harness Bridge (MCP + Events) ===
+
+#[tauri::command]
+fn get_harness_bridge_status(state: State<AppState>) -> harness_bridge::HarnessBridgeStatus {
+    state.harness_bridge.status(&data_dir())
+}
+
+#[tauri::command]
+async fn set_harness_bridge_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    port: Option<u16>,
+) -> Result<harness_bridge::HarnessBridgeStatus, String> {
+    let backend: std::sync::Arc<dyn harness_bridge::BridgeBackend> =
+        std::sync::Arc::new(harness_bridge::TauriBridgeBackend::new(app, data_dir()));
+    state.harness_bridge.apply_config(backend, enabled, port).await
+}
+
+#[tauri::command]
+async fn regenerate_harness_bridge_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<harness_bridge::HarnessBridgeStatus, String> {
+    let backend: std::sync::Arc<dyn harness_bridge::BridgeBackend> =
+        std::sync::Arc::new(harness_bridge::TauriBridgeBackend::new(app, data_dir()));
+    state.harness_bridge.regenerate_token(backend).await
+}
+
+#[tauri::command]
+fn get_harness_bridge_token() -> Result<String, String> {
+    harness_bridge::read_token_if_enabled(&data_dir())
+}
+
 #[tauri::command]
 fn toggle_pet_mute(state: State<AppState>) -> bool {
     let prev = state.pet.muted.load(Ordering::SeqCst);
@@ -1790,6 +1826,7 @@ fn main() {
         scheduler,
         approvals: agent::ApprovalManager::default(),
         pet: pet_state,
+        harness_bridge: harness_bridge::HarnessBridgeManager::default(),
     };
 
     tauri::Builder::default()
@@ -1797,6 +1834,7 @@ fn main() {
         .setup(|app| {
             handsfree::start_handsfree_service(app.handle().clone());
             scheduler::start_scheduler(app.handle().clone());
+            harness_bridge::start_bridge_on_boot(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1965,6 +2003,10 @@ fn main() {
             durable_runs_resume,
             durable_runs_dismiss,
             durable_runs_delete,
+            get_harness_bridge_status,
+            set_harness_bridge_config,
+            regenerate_harness_bridge_token,
+            get_harness_bridge_token,
             toggle_pet_mute,
             quit_app,
         ])

@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "barycenter": {
+      "command": "node",
+      "args": ["/path/to/barycenter/integrations/mcp/barycenter-mcp-stdio.mjs"],
+      "disabled": false,
+      "autoApprove": [
+        "memory_recall",
+        "project_list",
+        "project_get",
+        "session_search",
+        "set_status",
+        "notify"
+      ]
+    }
+  }
+}

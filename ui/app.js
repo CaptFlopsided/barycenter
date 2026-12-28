@@ -169,7 +169,7 @@
     if (titleEl) titleEl.textContent = name === "chat" ? (assistantName + " Chat") : (VIEW_TITLES[name] || assistantName);
     if (name === "fleet") loadFleet();
     if (name === "connect") { loadConnectApps(); }
-    if (name === "models") { loadToolApprovals(); loadLlmStatus(); loadIntegrations(); loadPersonality(); loadAssistantIdentity(); loadMicrophones(); loadDetectedBackends("settings-detect-chips"); loadAutostart(); loadPetMonitorSetting(); }
+    if (name === "models") { loadToolApprovals(); loadHarnessBridge(); loadLlmStatus(); loadIntegrations(); loadPersonality(); loadAssistantIdentity(); loadMicrophones(); loadDetectedBackends("settings-detect-chips"); loadAutostart(); loadPetMonitorSetting(); }
     if (name === "agent") { loadAgentHub(); }
     if (name === "subagents") { loadSubagents(); }
   }
@@ -745,6 +745,7 @@
           title.textContent = (always ? "Always approved: " : approved ? "Approved: " : "Denied: ") + (req.summary || req.tool);
           if (always) {
             loadToolApprovals();
+  loadHarnessBridge();
             maybeShowAutoApproveTip("always");
           }
         }
@@ -880,6 +881,12 @@
     });
     ev.listen("agent-approval-request", (e) => {
       if (e && e.payload) renderApprovalCard(e.payload);
+    });
+    ev.listen("harness-notify", (e) => {
+      const n = e && e.payload;
+      if (!n || !n.message) return;
+      const prefix = n.title ? (n.title + ": ") : "";
+      if (typeof showToast === "function") showToast(prefix + n.message);
     });
     ev.listen("job-completed", (e) => {
       const job = e && e.payload;
@@ -1452,6 +1459,114 @@
   $("btn-clear-tool-approvals").addEventListener("click", () => {
     changeToolApprovals("clear_tool_approvals");
   });
+
+  // --- Local Coding Harness Bridge (MCP & Plugins) ---
+  let harnessBridgeState = null;
+
+  function renderHarnessBridge(st) {
+    harnessBridgeState = st;
+    const toggle = $("harness-bridge-enabled");
+    const portInput = $("harness-bridge-port");
+    const badge = $("harness-bridge-badge");
+    const status = $("harness-bridge-status");
+    const copyUrl = $("btn-harness-copy-url");
+    const copyTok = $("btn-harness-copy-token");
+    if (!toggle || !portInput || !badge || !status) return;
+    toggle.checked = !!st.enabled;
+    portInput.value = String(st.port || 17321);
+    if (st.running) {
+      badge.textContent = "Running";
+      status.textContent = "Listening on " + st.url + " (token stored in app data dir)";
+    } else if (st.last_error) {
+      badge.textContent = "Error";
+      status.textContent = st.last_error;
+    } else {
+      badge.textContent = "Stopped";
+      status.textContent = "Off by default. Toggle on to accept local loopback MCP and plugin connections.";
+    }
+    if (copyUrl) copyUrl.disabled = !st.enabled;
+    if (copyTok) copyTok.disabled = !st.enabled;
+  }
+
+  async function loadHarnessBridge() {
+    try {
+      const st = await invoke("get_harness_bridge_status");
+      renderHarnessBridge(st);
+    } catch (e) {
+      const status = $("harness-bridge-status");
+      if (status) status.textContent = "Could not load harness bridge status: " + e;
+    }
+  }
+
+  if ($("harness-bridge-enabled")) {
+    $("harness-bridge-enabled").addEventListener("change", async (e) => {
+      const enabled = !!e.target.checked;
+      const portVal = parseInt(($("harness-bridge-port") && $("harness-bridge-port").value) || "17321", 10);
+      try {
+        const st = await invoke("set_harness_bridge_config", {
+          enabled,
+          port: Number.isFinite(portVal) ? portVal : 17321,
+        });
+        renderHarnessBridge(st);
+        if (typeof showToast === "function") {
+          showToast(enabled ? "Harness Bridge enabled on 127.0.0.1:" + st.port : "Harness Bridge stopped");
+        }
+      } catch (err) {
+        await loadHarnessBridge();
+        if ($("harness-bridge-status")) $("harness-bridge-status").textContent = "Error: " + err;
+      }
+    });
+  }
+  if ($("harness-bridge-port")) {
+    $("harness-bridge-port").addEventListener("change", async () => {
+      const enabled = !!($("harness-bridge-enabled") && $("harness-bridge-enabled").checked);
+      const portVal = parseInt($("harness-bridge-port").value || "17321", 10);
+      try {
+        const st = await invoke("set_harness_bridge_config", {
+          enabled,
+          port: Number.isFinite(portVal) ? portVal : 17321,
+        });
+        renderHarnessBridge(st);
+      } catch (err) {
+        await loadHarnessBridge();
+        if ($("harness-bridge-status")) $("harness-bridge-status").textContent = "Error: " + err;
+      }
+    });
+  }
+  if ($("btn-harness-copy-url")) {
+    $("btn-harness-copy-url").addEventListener("click", async () => {
+      const url = (harnessBridgeState && harnessBridgeState.url) || "http://127.0.0.1:17321/mcp";
+      try {
+        await navigator.clipboard.writeText(url);
+        if (typeof showToast === "function") showToast("Copied MCP URL: " + url);
+      } catch (_) {
+        if ($("harness-bridge-status")) $("harness-bridge-status").textContent = "MCP URL: " + url;
+      }
+    });
+  }
+  if ($("btn-harness-copy-token")) {
+    $("btn-harness-copy-token").addEventListener("click", async () => {
+      try {
+        const tok = await invoke("get_harness_bridge_token");
+        await navigator.clipboard.writeText(tok);
+        if (typeof showToast === "function") showToast("Copied Harness Bridge token to clipboard");
+      } catch (err) {
+        if ($("harness-bridge-status")) $("harness-bridge-status").textContent = "Could not copy token: " + err;
+      }
+    });
+  }
+  if ($("btn-harness-regen-token")) {
+    $("btn-harness-regen-token").addEventListener("click", async () => {
+      try {
+        const st = await invoke("regenerate_harness_bridge_token");
+        renderHarnessBridge(st);
+        if (typeof showToast === "function") showToast("Regenerated Harness Bridge token");
+      } catch (err) {
+        if ($("harness-bridge-status")) $("harness-bridge-status").textContent = "Could not regenerate token: " + err;
+      }
+    });
+  }
+
 
   // --- Workspace & Native Coding Tools ---
   $("btn-code-list").addEventListener("click", async () => {

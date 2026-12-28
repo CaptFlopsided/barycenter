@@ -1,6 +1,6 @@
 [package]
 name = "barycenter"
-version = "0.3.2"
+version = "0.4.0"
 description = "Barycenter — Native Rust + Tauri v2 desktop assistant with a 3D companion"
 authors = ["Barycenter contributors"]
 edition = "2021"

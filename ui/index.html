@@ -424,6 +424,29 @@
             <div id="tool-approvals-list" class="tool-approvals-list"></div>
             <div id="tool-approvals-status" class="status-line"></div>
           </div>
+
+          <div class="card harness-bridge-card" style="margin-top:14px;">
+            <div class="tool-approvals-head">
+              <h3>Coding Harness Bridge (MCP &amp; Plugins)</h3>
+              <span id="harness-bridge-badge" class="pill">Stopped</span>
+            </div>
+            <label class="audio-guard-toggle">
+              <input id="harness-bridge-enabled" type="checkbox" />
+              <span><strong>Enable Local Harness Bridge (127.0.0.1 only)</strong></span>
+            </label>
+            <div class="muted tool-approvals-hint">
+              Lets OpenCode, Pi, Codex CLI, Claude Code, Goose, Cline, and other MCP coding harnesses share your memory, project notes, voice, companion animations, and approval popups. Off by default; every request requires a local bearer token.
+            </div>
+            <div class="row" style="margin-top:10px; gap:8px; flex-wrap:wrap; align-items:flex-end;">
+              <label class="field-label" style="margin:0; min-width:120px;">Port
+                <input id="harness-bridge-port" type="number" min="1024" max="65535" value="17321" />
+              </label>
+              <button id="btn-harness-copy-url" type="button" class="ghost-btn">Copy MCP URL</button>
+              <button id="btn-harness-copy-token" type="button" class="ghost-btn">Copy Token</button>
+              <button id="btn-harness-regen-token" type="button" class="ghost-btn">Regenerate Token</button>
+            </div>
+            <div id="harness-bridge-status" class="status-line" style="margin-top:8px;"></div>
+          </div>
         </div>
 
         <div class="card" style="margin-top:14px;">

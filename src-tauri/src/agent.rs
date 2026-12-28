@@ -75,7 +75,7 @@ impl ApprovalManager {
         rx
     }
 
-    fn attach_rule(&self, id: &str, dir: &Path, rule: crate::tool_approvals::ApprovalRule) {
+    pub(crate) fn attach_rule(&self, id: &str, dir: &Path, rule: crate::tool_approvals::ApprovalRule) {
         let pending = self.pending.lock().unwrap();
         if pending.contains_key(id) {
             self.pending_rules

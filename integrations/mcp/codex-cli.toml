@@ -1,0 +1,10 @@
+# Add to ~/.codex/config.toml (or .codex/config.toml)
+# Option A: Streamable HTTP (recommended; set BARYCENTER_BRIDGE_TOKEN in your env)
+[mcp_servers.barycenter]
+url = "http://127.0.0.1:17321/mcp"
+bearer_token_env_var = "BARYCENTER_BRIDGE_TOKEN"
+
+# Option B: Stdio shim (auto-reads token from Barycenter's app data dir)
+# [mcp_servers.barycenter]
+# command = "node"
+# args = ["/path/to/barycenter/integrations/mcp/barycenter-mcp-stdio.mjs"]
