@@ -3231,3 +3231,16 @@ mod scale_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod pet_page_tests {
+    /// The companion page must load pet.js. A backslash-escaped closing tag
+    /// (`<\\/script>`) is not a real end tag, so the browser never runs the
+    /// script and the companion window stays blank and ignores clicks.
+    #[test]
+    fn companion_page_script_tag_is_closed_normally() {
+        let html = include_str!("../../ui/pet.html");
+        assert!(html.contains("<script src=\"pet.js\"></script>"));
+        assert!(!html.contains("<\\/script>"));
+    }
+}
