@@ -28,9 +28,11 @@
       <div id="coord-status" class="coord-pill"><span class="beacon"></span> Coordinator · Online</div>
 
       <nav class="nav-list">
-        <div class="nav-section">Flight Deck</div>
-        <button id="nav-new-chat" class="nav-btn active" data-view="chat">
-          <span class="nav-ico">+</span> Chat
+        <button id="nav-chat" type="button" class="nav-btn active" data-view="chat" title="Return to the current conversation">
+          <span class="nav-ico">&#9993;</span> Chat
+        </button>
+        <button id="nav-new-chat" type="button" class="nav-btn" title="Start a new conversation">
+          <span class="nav-ico">+</span> New Chat
         </button>
         <button id="nav-subagents" class="nav-btn" data-view="subagents">
           <span class="nav-ico">&#9670;</span> Sub-Agents
@@ -108,16 +110,59 @@
       <section id="view-chat" class="view active">
         <div id="session-bar" class="session-bar">
           <div class="session-bar-group">
-            <span class="session-pill-label">Session</span>
-            <select id="session-select" class="session-select" title="Switch conversation session"></select>
-            <span class="session-pill-label">Branch</span>
-            <select id="branch-select" class="session-select branch-select" title="Switch active conversation branch"></select>
+            <button id="btn-history-toggle" type="button" class="ghost-btn session-btn" title="Show or hide your saved conversations and their branches" aria-controls="history-panel" aria-expanded="false">&#9776; Conversations</button>
+            <span id="privacy-badge" class="privacy-badge" hidden></span>
+            <span id="current-conversation-label" class="current-conversation" title="The conversation you are in now"></span>
           </div>
           <div class="session-bar-actions">
-            <button id="btn-session-compact" type="button" class="ghost-btn session-btn" title="Compact older turns on this branch into a checkpoint">Compact</button>
-            <button id="btn-session-new" type="button" class="ghost-btn session-btn" title="Start a new JSONL session">+ New</button>
+            <button id="btn-offrecord" type="button" class="ghost-btn session-btn" title="Start a temporary off-the-record chat. Nothing in it is written to disk, and it disappears when you close it.">Off-the-record</button>
+            <button id="btn-session-compact" type="button" class="ghost-btn session-btn" title="Compact: summarize older turns in this conversation to save context. Recent messages stay as they are.">Compact</button>
+            <button id="btn-session-new" type="button" class="ghost-btn session-btn" title="Start a fresh conversation. Your saved conversations stay in the Conversations list.">+ New</button>
+            <button id="btn-history-help" type="button" class="ghost-btn session-btn history-help-btn" title="What do conversations, branches, Compact, and hidden chats mean?" aria-label="Explain conversations">?</button>
           </div>
         </div>
+        <div id="history-help" class="history-help" role="dialog" aria-label="About conversations" hidden>
+          <strong>Conversations &amp; branches</strong>
+          <ul>
+            <li><b>Conversation:</b> a saved chat thread. Open <b>Conversations</b> to go back to any earlier one.</li>
+            <li><b>Branch:</b> an alternate version, created when you fork (or edit/rewind) from an earlier message. Conversations with branches show an arrow to switch between versions.</li>
+            <li><b>Compact:</b> summarizes older turns to save context. Recent messages stay as they are.</li>
+            <li><b>+ New:</b> starts a fresh conversation. Older ones stay saved.</li>
+            <li><b>Hidden:</b> private conversations kept encrypted and locked behind a PIN. They never show in the normal list, search, project memory, or saved runs.</li>
+            <li><b>Off-the-record:</b> a temporary chat that is never written to disk and disappears when closed.</li>
+          </ul>
+          <button type="button" class="ghost-btn session-btn" id="btn-history-help-close">Got it</button>
+        </div>
+        <aside id="history-panel" class="history-panel" aria-label="Conversation history" hidden>
+          <div class="history-head">
+            <strong>Conversations</strong>
+            <button type="button" id="btn-history-close" class="ghost-btn session-btn" title="Close the conversations list" aria-label="Close">&times;</button>
+          </div>
+          <input id="history-search" type="search" class="history-search" placeholder="Search conversations..." autocomplete="off" />
+          <div class="history-actions">
+            <button type="button" id="btn-history-new" class="ghost-btn session-btn" title="Start a fresh conversation. Older ones stay saved.">+ New</button>
+            <button type="button" id="btn-history-new-hidden" class="ghost-btn session-btn" title="Start a new hidden chat (PIN required).">+ New Hidden Chat</button>
+            <button type="button" id="btn-history-offrecord" class="ghost-btn session-btn" title="Temporary chat that is never saved to disk.">Off-the-record</button>
+          </div>
+          <div id="history-list" class="history-list"></div>
+          <div class="history-hidden-section">
+            <div class="history-hidden-head">
+              <button type="button" id="btn-hidden-toggle" class="history-hidden-toggle" title="Hidden chats are locked behind your PIN.">&#128274; Hidden</button>
+              <button type="button" id="btn-hidden-lock" class="ghost-btn session-btn" hidden title="Lock hidden chats now">Lock</button>
+            </div>
+            <div id="hidden-unlock-form" class="hidden-unlock-form" hidden>
+              <div id="hidden-unlock-hint" class="muted"></div>
+              <input id="hidden-pin-input" type="password" placeholder="PIN or passphrase" autocomplete="off" />
+              <input id="hidden-pin-confirm" type="password" placeholder="Confirm PIN or passphrase" autocomplete="off" hidden />
+              <div class="history-actions">
+                <button type="button" id="btn-hidden-unlock" class="primary-btn session-btn">Unlock</button>
+                <button type="button" id="btn-hidden-cancel" class="ghost-btn session-btn">Cancel</button>
+              </div>
+              <div id="hidden-unlock-error" class="status-line"></div>
+            </div>
+            <div id="hidden-list" class="history-list"></div>
+          </div>
+        </aside>
         <div id="durable-runs-banner" class="durable-banner" style="display:none;"></div>
         <div id="chat-scroll" class="chat-scroll">
           <div id="hero-empty" class="hero-empty">
@@ -354,6 +399,30 @@
             </div>
             <button id="btn-save-personality" class="primary-btn" style="margin-top:12px;">Save Personality</button>
             <div id="personality-status" class="status-line"></div>
+          </div>
+
+          <div class="card tool-approvals-card">
+            <div class="tool-approvals-head">
+              <h3>Tool Execution &amp; Auto-Approvals</h3>
+              <button id="btn-clear-tool-approvals" type="button" class="ghost-btn session-btn" hidden>Clear All</button>
+            </div>
+            <label class="field-label" style="margin-bottom:10px;">Tool-Step Limit (per turn)
+              <select id="tool-step-limit-select">
+                <option value="25">25 rounds (50 calls)</option>
+                <option value="50">50 rounds (100 calls)</option>
+                <option value="100" selected>100 rounds / 150 calls (Default)</option>
+                <option value="200">200 rounds (400 calls)</option>
+                <option value="0">Unlimited (Loop breaker + Stop only)</option>
+              </select>
+            </label>
+            <div class="muted tool-approvals-hint" style="margin-top:-4px;margin-bottom:10px;">Loop breaker and Stop button stay active at every limit, including Unlimited.</div>
+            <label class="audio-guard-toggle">
+              <input id="tool-auto-approve-all" type="checkbox" />
+              <span><strong>Auto-Approve All Tools (skip approval prompts)</strong></span>
+            </label>
+            <div class="muted tool-approvals-hint">When enabled, Barycenter runs shell commands, writes files, and performs other approval-gated actions without asking. Changes save immediately.</div>
+            <div id="tool-approvals-list" class="tool-approvals-list"></div>
+            <div id="tool-approvals-status" class="status-line"></div>
           </div>
         </div>
 
@@ -649,6 +718,14 @@
   </div>
 
   <div id="toast" class="toast"></div>
+  <div id="auto-approve-tip" class="auto-approve-tip" role="status" aria-live="polite" hidden>
+    <div class="auto-approve-tip-text">Tired of approving? You can turn on <strong>Auto-Approve All Tools</strong> in Personality &amp; Models.</div>
+    <div class="auto-approve-tip-actions">
+      <button id="auto-approve-tip-settings" type="button" class="primary-btn">Open Settings</button>
+      <button id="auto-approve-tip-never" type="button" class="ghost-btn">Don't show again</button>
+      <button id="auto-approve-tip-close" type="button" class="ghost-btn auto-approve-tip-close" aria-label="Dismiss tip" title="Dismiss">&times;</button>
+    </div>
+  </div>
   <script src="app.js"></script>
 </body>
 </html>

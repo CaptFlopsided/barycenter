@@ -3,6 +3,7 @@
 mod aec;
 mod agent;
 mod autostart;
+mod agent_progress;
 mod coding_tools;
 mod connect_apps;
 mod conversation;
@@ -19,10 +20,13 @@ mod os_voice;
 mod pet;
 mod setup_detect;
 mod subagents;
+mod privacy;
+mod project_memory;
 mod scheduler;
 mod sessions;
 mod skills;
 mod speech;
+mod tool_approvals;
 mod tools;
 mod voice;
 
@@ -53,6 +57,7 @@ pub struct AppState {
     sessions: Mutex<sessions::SessionStore>,
     pub llm: LlmRouter,
     pub memory: memory::MemoryStore,
+    pub projects: project_memory::ProjectMemoryStore,
     pub scheduler: scheduler::SchedulerStore,
     pub approvals: agent::ApprovalManager,
     pub pet: PetState,
@@ -293,6 +298,16 @@ fn set_thinking_enabled(state: State<AppState>, enabled: bool) -> Result<LlmStat
 }
 
 #[tauri::command]
+fn get_max_tool_rounds(state: State<AppState>) -> u32 {
+    state.llm.get_max_tool_rounds()
+}
+
+#[tauri::command]
+fn set_max_tool_rounds(state: State<AppState>, max_rounds: u32) -> Result<LlmStatus, String> {
+    state.llm.set_max_tool_rounds(max_rounds)
+}
+
+#[tauri::command]
 fn memory_list(state: State<AppState>) -> Vec<memory::MemoryEntry> {
     state.memory.list()
 }
@@ -369,6 +384,154 @@ async fn jobs_run_now(app: AppHandle, state: State<'_, AppState>, id: String) ->
 #[tauri::command]
 fn approve_tool_call(state: State<AppState>, id: String, approved: bool) -> Result<bool, String> {
     Ok(state.approvals.resolve(&id, approved))
+}
+
+#[tauri::command]
+fn approve_tool_call_always(state: State<AppState>, id: String) -> Result<bool, String> {
+    state.approvals.resolve_always(&id)
+}
+
+#[tauri::command]
+fn list_tool_approvals() -> Result<tool_approvals::ToolApprovals, String> {
+    tool_approvals::load(&data_dir())
+}
+
+#[tauri::command]
+fn add_tool_approval(rule: tool_approvals::ApprovalRule) -> Result<tool_approvals::ToolApprovals, String> {
+    tool_approvals::add(&data_dir(), rule)
+}
+
+#[tauri::command]
+fn remove_tool_approval(rule: tool_approvals::ApprovalRule) -> Result<tool_approvals::ToolApprovals, String> {
+    tool_approvals::remove(&data_dir(), &rule)
+}
+
+#[tauri::command]
+fn clear_tool_approvals() -> Result<tool_approvals::ToolApprovals, String> {
+    tool_approvals::clear(&data_dir())
+}
+
+#[tauri::command]
+fn set_auto_approve_all(enabled: bool) -> Result<tool_approvals::ToolApprovals, String> {
+    tool_approvals::set_all(&data_dir(), enabled)
+}
+
+/// Small UI preferences file (ui_prefs.json). Kept separate from config.json
+/// and voice.json so UI hints never rewrite audio or app configuration.
+fn read_ui_prefs() -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read(data_dir().join("ui_prefs.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_ui_pref(key: String) -> Result<serde_json::Value, String> {
+    if key.is_empty() || key.len() > 64 {
+        return Err("Invalid UI preference key.".to_string());
+    }
+    Ok(read_ui_prefs()
+        .get(&key)
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
+}
+
+#[tauri::command]
+fn set_ui_pref(key: String, value: serde_json::Value) -> Result<(), String> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Invalid UI preference key.".to_string());
+    }
+    let mut prefs = read_ui_prefs();
+    if prefs.len() >= 64 && !prefs.contains_key(&key) {
+        return Err("Too many UI preferences.".to_string());
+    }
+    prefs.insert(key, value);
+    let path = data_dir().join("ui_prefs.json");
+    let tmp = data_dir().join("ui_prefs.json.tmp");
+    let raw = serde_json::to_vec_pretty(&serde_json::Value::Object(prefs))
+        .map_err(|e| format!("Could not encode UI preferences: {}", e))?;
+    std::fs::write(&tmp, raw).map_err(|e| format!("Could not save UI preferences: {}", e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Could not save UI preferences: {}", e))?;
+    Ok(())
+}
+
+/// Recover progress for turns saved by older versions, which stored only a
+/// generic limit message. Match durable runs to this session's timestamps.
+fn restore_legacy_progress(
+    dir: &Path,
+    entries: &[sessions::SessionEntry],
+    messages: &mut [serde_json::Value],
+) {
+    let Some(last) = entries.last() else { return };
+    if last.role != "user" || !agent_progress::is_continue(&last.content) {
+        return;
+    }
+    let runs = durable_runs::list_runs(dir);
+    let mut i = entries.len() - 1;
+    let mut recovered: Vec<String> = Vec::new();
+    while i >= 2 {
+        let assistant = &entries[i - 1];
+        let user = &entries[i - 2];
+        if assistant.role != "assistant"
+            || assistant.content.trim() != agent_progress::LEGACY_LIMIT
+            || user.role != "user"
+        {
+            break;
+        }
+        let start = chrono::DateTime::parse_from_rfc3339(&user.timestamp);
+        let end = chrono::DateTime::parse_from_rfc3339(&assistant.timestamp);
+        if let (Ok(start), Ok(end)) = (start, end) {
+            if let Some(run) = runs.iter().find(|r| {
+                let created = chrono::DateTime::parse_from_rfc3339(&r.created_at);
+                let updated = chrono::DateTime::parse_from_rfc3339(&r.updated_at);
+                matches!((created, updated), (Ok(c), Ok(u)) if c >= start && u <= end)
+                    && r.goal == user.content.trim().chars().take(500).collect::<String>()
+            }) {
+                for step in run.steps.iter().rev() {
+                    recovered.push(format!("- [{}] {}", step.status, step.summary));
+                }
+            }
+        }
+        if agent_progress::is_continue(&user.content) {
+            i -= 2;
+        } else {
+            break;
+        }
+    }
+    if recovered.is_empty() {
+        return;
+    }
+    recovered.reverse();
+    let mut journal = String::new();
+    for line in recovered.iter().rev() {
+        if journal.chars().count() + line.chars().count() > 1400 {
+            break;
+        }
+        journal.insert_str(0, &format!("{}\n", line));
+    }
+    if let Some(prev) = messages
+        .iter_mut()
+        .rev()
+        .skip(1)
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+    {
+        if prev.get("content").and_then(|c| c.as_str()).map(str::trim)
+            == Some(agent_progress::LEGACY_LIMIT)
+        {
+            prev["content"] = serde_json::Value::String(format!(
+                "{}\n{}\n{}",
+                agent_progress::LEGACY_LIMIT,
+                agent_progress::PROGRESS_MARKER,
+                agent_progress::redact(journal.trim_end())
+            ));
+        }
+    }
 }
 
 #[tauri::command]
@@ -521,21 +684,82 @@ fn set_personality(state: State<AppState>, settings: PersonalitySettings) -> Per
     settings
 }
 
-#[tauri::command]
-fn get_messages(state: State<AppState>) -> Vec<ChatMessage> {
-    state.conversation.lock().unwrap().messages.clone()
+fn switch_session_and_sync(
+    sess: &mut sessions::SessionStore,
+    conv: &mut ConversationStore,
+    session_id: &str,
+) -> Result<sessions::SessionStateView, String> {
+    let view = sess.switch_session(session_id)?;
+    conv.sync_from_session_entries(&view.entries);
+    Ok(view)
+}
+
+fn current_display_messages(
+    sess: &sessions::SessionStore,
+    conv: &mut ConversationStore,
+) -> Vec<ChatMessage> {
+    if conv.messages.is_empty() {
+        let active = sess.active_messages();
+        if active.iter().any(|e| e.kind == sessions::EntryKind::Message) {
+            conv.sync_from_session_entries(&active);
+        }
+    }
+    // Show all retained messages on the active branch without changing the
+    // compacted context sent to the model.
+    let all = sess.active_path_all();
+    let first_visible = conv.messages.iter().find_map(|m| m.id.as_deref());
+    let older_end = match first_visible {
+        Some(id) => all.iter().position(|e| e.id == id),
+        None if conv.messages.is_empty() => Some(all.len()),
+        None => None,
+    };
+    let mut display = Vec::new();
+    if let Some(end) = older_end {
+        let older: Vec<sessions::SessionEntry> = all[..end]
+            .iter()
+            .filter(|e| e.kind == sessions::EntryKind::Message)
+            .cloned()
+            .collect();
+        if !older.is_empty() {
+            for chunk in older.chunks(conversation::MAX_HISTORY_MESSAGES) {
+                let mut temp = ConversationStore::default();
+                temp.sync_from_session_entries(chunk);
+                display.extend(temp.messages);
+            }
+        }
+    }
+    display.extend(conv.messages.iter().cloned());
+    display
 }
 
 #[tauri::command]
-fn clear_chat(state: State<AppState>) -> Vec<ChatMessage> {
+fn get_messages(state: State<AppState>) -> Vec<ChatMessage> {
+    enforce_hidden_lock(state.inner());
+    let sess = state.sessions.lock().unwrap();
+    let mut conv = state.conversation.lock().unwrap();
+    current_display_messages(&sess, &mut conv)
+}
+
+fn ensure_session_change_allowed() -> Result<(), String> {
+    if CHAT_BUSY.load(Ordering::SeqCst) {
+        return Err("Wait for Barycenter to finish answering, or stop it, before changing chats.".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_chat(state: State<AppState>) -> Result<Vec<ChatMessage>, String> {
+    ensure_session_change_allowed()?;
+    let mut sess = state.sessions.lock().unwrap();
+    let view = sess.open_new_session(None)?;
     let mut guard = state.conversation.lock().unwrap();
-    guard.clear();
-    let _ = state.sessions.lock().unwrap().new_session(None);
-    Vec::new()
+    guard.sync_from_session_entries(&view.entries);
+    Ok(guard.messages.clone())
 }
 
 #[tauri::command]
 async fn send_chat(state: State<'_, AppState>, prompt: String) -> Result<ChatReply, String> {
+    enforce_hidden_lock(state.inner());
     let trimmed = prompt.trim().to_string();
     if trimmed.is_empty() {
         return Err("Empty message".to_string());
@@ -573,21 +797,48 @@ async fn send_chat(state: State<'_, AppState>, prompt: String) -> Result<ChatRep
         }
     }
 
+    let mut extra_blocks: Vec<String> = Vec::new();
+    if let Some(mem_block) = state.memory.prompt_block(&trimmed, 8) {
+        extra_blocks.push(mem_block);
+    }
+    if let Some(proj_block) = state.projects.prompt_block() {
+        extra_blocks.push(proj_block);
+    }
+    let ctx_window = state.llm.active_context_window().await;
     let (api_messages, discretion) = {
         let guard = state.conversation.lock().unwrap();
-        (guard.build_api_messages(), guard.settings.discretion)
+        (
+            guard.build_api_messages_with_budget(false, &extra_blocks, Some(ctx_window)),
+            guard.settings.discretion,
+        )
     };
 
     let active = state.llm.load_config().active_provider;
     let reply_text = state.llm.chat(api_messages).await?;
     let speech_text = speech::safe_line(&reply_text, discretion);
 
-    let messages = {
-        let entry_id = state.sessions.lock().unwrap().append_message("assistant", &reply_text).ok().map(|e| e.id);
+    let (messages, session_id, session_title) = {
+        let mut sess = state.sessions.lock().unwrap();
+        let (sid, stitle) = sess.active_session_meta();
+        let entry_id = sess.append_message("assistant", &reply_text).ok().map(|e| e.id);
+        let compacted = sess.maybe_auto_compact(conversation::MAX_HISTORY_MESSAGES, 60);
         let mut guard = state.conversation.lock().unwrap();
-        guard.push_with_id("assistant", reply_text.clone(), entry_id);
-        guard.messages.clone()
+        if compacted {
+            guard.sync_from_session_entries(&sess.active_messages());
+        } else {
+            guard.push_with_meta(entry_id, "assistant", reply_text.clone(), None);
+        }
+        (guard.messages.clone(), sid, stitle)
     };
+    if !privacy::is_private_active() {
+        let _ = state.projects.extract_and_update_from_turn(
+        &session_id,
+        &session_title,
+        &trimmed,
+        &reply_text,
+        None,
+        );
+    }
 
     Ok(ChatReply {
         text: reply_text,
@@ -624,6 +875,7 @@ async fn run_chat_stream(
     speak: bool,
     stt_ms: Option<u64>,
 ) -> Result<ChatReply, String> {
+    enforce_hidden_lock(state);
     let trimmed = prompt.trim().to_string();
     if trimmed.is_empty() {
         return Err("Empty message".to_string());
@@ -635,8 +887,18 @@ async fn run_chat_stream(
     CHAT_CANCEL.store(false, Ordering::SeqCst);
 
     let result = send_chat_stream_inner(app, state, trimmed, source, speak, stt_ms).await;
-    if let Err(ref e) = result {
-        let _ = app.emit("chat-stream-error", e.clone());
+    match &result {
+        Ok(reply) => log_ui_diag(&format!(
+            "CHAT_DONE source={} cancelled={} chars={}",
+            source,
+            reply.cancelled,
+            reply.text.chars().count()
+        )),
+        Err(e) => {
+            // Provider errors can contain response details; record only the event type.
+            log_ui_diag(&format!("CHAT_ERROR source={}", source));
+            let _ = app.emit("chat-stream-error", e.clone());
+        }
     }
     result
 }
@@ -683,15 +945,29 @@ async fn send_chat_stream_inner(
     if let Some(mem_block) = state.memory.prompt_block(&trimmed, 8) {
         extra_blocks.push(mem_block);
     }
+    if let Some(proj_block) = state.projects.prompt_block() {
+        extra_blocks.push(proj_block);
+    }
     if let Some(skill_block) = skills::catalog_prompt_block(&dir) {
         extra_blocks.push(skill_block);
     }
     extra_blocks.push(agent::tool_system_prompt());
 
-    let (api_messages, discretion) = {
+    let ctx_window = state.llm.active_context_window().await;
+    let (mut api_messages, discretion) = {
         let guard = state.conversation.lock().unwrap();
-        (guard.build_api_messages_with_context(speak, &extra_blocks), guard.settings.discretion)
+        (
+            guard.build_api_messages_with_budget(speak, &extra_blocks, Some(ctx_window)),
+            guard.settings.discretion,
+        )
     };
+    {
+        let entries = state.sessions.lock().unwrap().active_messages();
+        if agent_progress::is_continue(&trimmed) {
+            restore_legacy_progress(&dir, &entries, &mut api_messages);
+        }
+        agent_progress::attach_session_progress(&entries, &mut api_messages);
+    }
 
     let active = state.llm.load_config().active_provider;
     let _ = app.emit("chat-stream-start", serde_json::json!({ "provider": active, "prompt": trimmed, "source": source }));
@@ -767,20 +1043,44 @@ async fn send_chat_stream_inner(
     if outcome.steps > 0 {
         log_ui_diag(&format!("AGENT_TURN source={} steps={}", source, outcome.steps));
     }
-    let reply_text = outcome.text;
+    let reply_text = if outcome.text.trim().is_empty() && !outcome.cancelled {
+        "I couldn't get a usable reply from the model. Please try again.".to_string()
+    } else {
+        outcome.text
+    };
     let speech_text = speech::safe_line(&reply_text, discretion);
-    let messages = {
+    let saved_prog_for_project = outcome.saved_progress.clone();
+    let (messages, session_id, session_title) = {
+        let mut sess = state.sessions.lock().unwrap();
+        let (sid, stitle) = sess.active_session_meta();
         let entry_id = if !reply_text.trim().is_empty() {
-            state.sessions.lock().unwrap().append_message("assistant", &reply_text).ok().map(|e| e.id)
+            sess.append_message_with_progress("assistant", &reply_text, outcome.saved_progress.clone())
+                .ok().map(|e| e.id)
         } else {
             None
         };
+        let compacted = if !reply_text.trim().is_empty() {
+            sess.maybe_auto_compact(conversation::MAX_HISTORY_MESSAGES, 60)
+        } else {
+            false
+        };
         let mut guard = state.conversation.lock().unwrap();
-        if !reply_text.trim().is_empty() {
-            guard.push_with_id("assistant", reply_text.clone(), entry_id);
+        if compacted {
+            guard.sync_from_session_entries(&sess.active_messages());
+        } else if !reply_text.trim().is_empty() {
+            guard.push_with_meta(entry_id, "assistant", reply_text.clone(), None);
         }
-        guard.messages.clone()
+        (guard.messages.clone(), sid, stitle)
     };
+    if !outcome.cancelled && !reply_text.trim().is_empty() && !privacy::is_private_active() {
+        let _ = state.projects.extract_and_update_from_turn(
+            &session_id,
+            &session_title,
+            &trimmed,
+            &reply_text,
+            saved_prog_for_project.as_ref(),
+            );
+        }
 
     let reply = ChatReply {
         text: reply_text,
@@ -910,8 +1210,37 @@ async fn code_run_command(
 
 // --- 3D Desktop Pet Window Commands ---
 
+fn lock_hidden_for_minimize(app: &AppHandle, state: &AppState) {
+    let left = state
+        .sessions
+        .lock()
+        .unwrap()
+        .lock_hidden()
+        .unwrap_or(false);
+    if left {
+        let view = state.sessions.lock().unwrap().state_view();
+        state
+            .conversation
+            .lock()
+            .unwrap()
+            .sync_from_session_entries(&view.entries);
+        let _ = app.emit("privacy-locked", true);
+    }
+}
+
 #[tauri::command]
 fn minimize_to_pet(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    // Hidden chats lock again when the window minimizes to the robot pet.
+    let left = state
+        .sessions
+        .lock()
+        .unwrap()
+        .lock_hidden()
+        .unwrap_or(false);
+    if left {
+        sync_after_session_change(&state);
+        let _ = app.emit("privacy-locked", true);
+    }
     pet::minimize_to_pet(&app, &state.pet)
 }
 
@@ -1014,6 +1343,7 @@ fn set_audio_mode(
 
 #[tauri::command]
 fn session_get_state(state: State<AppState>) -> sessions::SessionStateView {
+    enforce_hidden_lock(state.inner());
     state.sessions.lock().unwrap().state_view()
 }
 
@@ -1087,7 +1417,9 @@ fn session_new(
     state: State<AppState>,
     title: Option<String>,
 ) -> Result<sessions::SessionStateView, String> {
-    let view = state.sessions.lock().unwrap().new_session(title.as_deref())?;
+    ensure_session_change_allowed()?;
+    let mut sess = state.sessions.lock().unwrap();
+    let view = sess.open_new_session(title.as_deref())?;
     state
         .conversation
         .lock()
@@ -1101,13 +1433,188 @@ fn session_switch(
     state: State<AppState>,
     session_id: String,
 ) -> Result<sessions::SessionStateView, String> {
-    let view = state.sessions.lock().unwrap().switch_session(&session_id)?;
+    let mut sess = state.sessions.lock().unwrap();
+    if sess.active_session_meta().0 != session_id {
+        ensure_session_change_allowed()?;
+    }
+    let mut conv = state.conversation.lock().unwrap();
+    switch_session_and_sync(&mut sess, &mut conv, &session_id)
+}
+
+// === Conversation history, hidden chats, off-the-record ===
+
+/// If the Hidden section locked (idle timeout or explicit lock) while a hidden
+/// chat is open, leave it so its content is no longer shown.
+fn enforce_hidden_lock(state: &AppState) -> bool {
+    let mut sess = state.sessions.lock().unwrap();
+    if sess.privacy() == sessions::ChatPrivacy::Hidden && !privacy::is_unlocked() {
+        let _ = sess.lock_hidden();
+        let view = sess.state_view();
+        drop(sess);
+        state
+            .conversation
+            .lock()
+            .unwrap()
+            .sync_from_session_entries(&view.entries);
+        return true;
+    }
+    false
+}
+
+fn sync_after_session_change(state: &State<AppState>) -> sessions::SessionStateView {
+    let sess = state.sessions.lock().unwrap();
+    let view = sess.state_view();
     state
         .conversation
         .lock()
         .unwrap()
         .sync_from_session_entries(&view.entries);
-    Ok(view)
+    view
+}
+
+#[tauri::command]
+fn history_list(
+    state: State<AppState>,
+    query: Option<String>,
+    include_hidden: Option<bool>,
+) -> Result<sessions::HistoryView, String> {
+    enforce_hidden_lock(state.inner());
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .history_list(query.as_deref(), include_hidden.unwrap_or(false))
+}
+
+#[tauri::command]
+fn history_open(
+    state: State<AppState>,
+    session_id: String,
+    branch: Option<String>,
+    hidden: Option<bool>,
+) -> Result<sessions::SessionStateView, String> {
+    ensure_session_change_allowed()?;
+    {
+        let mut sess = state.sessions.lock().unwrap();
+        if hidden.unwrap_or(false) {
+            sess.open_hidden(&session_id)?;
+        } else {
+            sess.switch_session(&session_id)?;
+        }
+        if let Some(b) = branch.as_deref().filter(|b| !b.is_empty()) {
+            sess.switch_branch(b)?;
+        }
+    }
+    crate::privacy::touch();
+    Ok(sync_after_session_change(&state))
+}
+
+#[tauri::command]
+fn history_rename(
+    state: State<AppState>,
+    session_id: String,
+    title: String,
+) -> Result<(), String> {
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .rename_session(&session_id, &title)
+}
+
+#[tauri::command]
+fn history_delete(
+    state: State<AppState>,
+    session_id: String,
+) -> Result<sessions::SessionStateView, String> {
+    ensure_session_change_allowed()?;
+    state.sessions.lock().unwrap().delete_session(&session_id)?;
+    Ok(sync_after_session_change(&state))
+}
+
+#[derive(serde::Serialize)]
+struct PrivacyStatus {
+    privacy: String,
+    pin_set: bool,
+    hidden_unlocked: bool,
+}
+
+fn privacy_status_of(state: &State<AppState>) -> PrivacyStatus {
+    let sess = state.sessions.lock().unwrap();
+    PrivacyStatus {
+        privacy: match sess.privacy() {
+            sessions::ChatPrivacy::Normal => "normal",
+            sessions::ChatPrivacy::Hidden => "hidden",
+            sessions::ChatPrivacy::OffRecord => "offrecord",
+        }
+        .to_string(),
+        pin_set: privacy::pin_is_set(&data_dir()),
+        hidden_unlocked: privacy::is_unlocked(),
+    }
+}
+
+#[tauri::command]
+fn privacy_status(state: State<AppState>) -> PrivacyStatus {
+    enforce_hidden_lock(state.inner());
+    privacy_status_of(&state)
+}
+
+#[tauri::command]
+fn hidden_set_pin(state: State<AppState>, pin: String) -> Result<PrivacyStatus, String> {
+    privacy::set_pin(&data_dir(), &pin)?;
+    Ok(privacy_status_of(&state))
+}
+
+#[tauri::command]
+fn hidden_unlock(state: State<AppState>, pin: String) -> Result<PrivacyStatus, String> {
+    privacy::unlock(&data_dir(), &pin)?;
+    Ok(privacy_status_of(&state))
+}
+
+#[tauri::command]
+fn hidden_lock(state: State<AppState>) -> Result<sessions::SessionStateView, String> {
+    state.sessions.lock().unwrap().lock_hidden()?;
+    Ok(sync_after_session_change(&state))
+}
+
+#[tauri::command]
+fn hidden_touch() {
+    privacy::touch();
+}
+
+#[tauri::command]
+fn hidden_new(state: State<AppState>) -> Result<sessions::SessionStateView, String> {
+    ensure_session_change_allowed()?;
+    state.sessions.lock().unwrap().start_hidden()?;
+    Ok(sync_after_session_change(&state))
+}
+
+#[tauri::command]
+fn hidden_hide_current(state: State<AppState>) -> Result<sessions::SessionStateView, String> {
+    ensure_session_change_allowed()?;
+    state.sessions.lock().unwrap().hide_current()?;
+    Ok(sync_after_session_change(&state))
+}
+
+#[tauri::command]
+fn hidden_unhide_current(state: State<AppState>) -> Result<sessions::SessionStateView, String> {
+    ensure_session_change_allowed()?;
+    state.sessions.lock().unwrap().unhide_current()?;
+    Ok(sync_after_session_change(&state))
+}
+
+#[tauri::command]
+fn offrecord_start(state: State<AppState>) -> Result<sessions::SessionStateView, String> {
+    ensure_session_change_allowed()?;
+    state.sessions.lock().unwrap().start_offrecord()?;
+    Ok(sync_after_session_change(&state))
+}
+
+#[tauri::command]
+fn private_leave(state: State<AppState>) -> Result<sessions::SessionStateView, String> {
+    ensure_session_change_allowed()?;
+    state.sessions.lock().unwrap().leave_private()?;
+    Ok(sync_after_session_change(&state))
 }
 
 // === Hot-Loadable Tool Extension commands ===
@@ -1242,12 +1749,32 @@ fn main() {
     let identity = identity::load_identity(&dir);
     handsfree::set_wake_word(&identity.wake_word);
     let llm = LlmRouter::new(dir.clone());
+    let session_store = sessions::SessionStore::load_or_init(dir.clone());
+    let mut initial_conv = ConversationStore {
+        messages: Vec::new(),
+        settings: conversation::load_personality(&dir),
+        session_summary: None,
+    };
+    initial_conv.sync_from_session_entries(&session_store.active_messages());
+    let pet_cfg = pet::load_pet_settings(&dir);
+
     let memory = memory::MemoryStore::new(dir.clone());
+    let projects = project_memory::ProjectMemoryStore::new(dir.clone());
+    {
+        let (active_sid, active_title) = session_store.active_session_meta();
+        let active_entries = session_store.active_messages();
+        if let Some(seeded) = projects.seed_from_session_if_missing(&active_sid, &active_title, &active_entries) {
+            log_ui_diag(&format!(
+                "PROJECT_MEMORY_SEEDED slug={} steps={}",
+                seeded.slug,
+                seeded.plan_steps.len()
+            ));
+        }
+    }
     let scheduler = scheduler::SchedulerStore::new(dir.clone());
-    let sessions_store = sessions::SessionStore::load_or_init(dir.clone());
-    let mut conv_store = ConversationStore::default();
-    conv_store.sync_from_session_entries(&sessions_store.state_view().entries);
-    let pet_settings = pet::load_pet_settings(&dir);
+    let sessions_store = session_store;
+    let conv_store = initial_conv;
+    let pet_settings = pet_cfg;
     let pet_state = PetState::default();
     pet_state.allow_all_monitors.store(
         pet_settings.pet_allow_all_monitors,
@@ -1259,6 +1786,7 @@ fn main() {
         sessions: Mutex::new(sessions_store),
         llm,
         memory,
+        projects,
         scheduler,
         approvals: agent::ApprovalManager::default(),
         pet: pet_state,
@@ -1280,6 +1808,7 @@ fn main() {
                         if is_min {
                             let app = window.app_handle();
                             let state = app.state::<AppState>();
+                            lock_hidden_for_minimize(app, &state);
                             if !state.pet.visible.load(Ordering::SeqCst) {
                                 let _ = pet::minimize_to_pet(app, &state.pet);
                             }
@@ -1289,6 +1818,7 @@ fn main() {
                         if window.is_minimized().unwrap_or(false) {
                             let app = window.app_handle();
                             let state = app.state::<AppState>();
+                            lock_hidden_for_minimize(app, &state);
                             if !state.pet.visible.load(Ordering::SeqCst) {
                                 let _ = pet::minimize_to_pet(app, &state.pet);
                             }
@@ -1327,6 +1857,8 @@ fn main() {
             open_connect_app,
             set_active_provider,
             set_thinking_enabled,
+            get_max_tool_rounds,
+            set_max_tool_rounds,
             memory_list,
             memory_add,
             memory_delete,
@@ -1341,6 +1873,14 @@ fn main() {
             jobs_delete,
             jobs_run_now,
             approve_tool_call,
+            approve_tool_call_always,
+            list_tool_approvals,
+            add_tool_approval,
+            remove_tool_approval,
+            clear_tool_approvals,
+            set_auto_approve_all,
+            get_ui_pref,
+            set_ui_pref,
             screen_copilot,
             start_pet_drag,
             get_llm_status,
@@ -1401,6 +1941,20 @@ fn main() {
             session_compact,
             session_new,
             session_switch,
+            history_list,
+            history_open,
+            history_rename,
+            history_delete,
+            privacy_status,
+            hidden_set_pin,
+            hidden_unlock,
+            hidden_lock,
+            hidden_touch,
+            hidden_new,
+            hidden_hide_current,
+            hidden_unhide_current,
+            offrecord_start,
+            private_leave,
             extensions_list,
             extensions_save,
             extensions_toggle,

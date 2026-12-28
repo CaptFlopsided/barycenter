@@ -10,7 +10,11 @@ It gives you a fast desktop assistant that can chat, talk hands-free over speake
 
 ### 1. Streaming Chat & Branching Sessions
 - **Real-time streaming chat** with Markdown formatting, one-click Copy, Stop, and a **Thinking ON/OFF** toggle for reasoning models.
-- **Branching JSONL conversations:** Fork any message into a new branch to explore a different direction without losing your original thread. Switch sessions or branches from the chat bar, rewind, or compact long threads into clean checkpoints.
+- **Branching JSONL conversations:** Fork any message into a new branch to explore a different direction without losing your original thread. Rewind or compact long threads into clean checkpoints.
+- **Conversation history panel:** The **Conversations** button opens a slide-out list of every saved chat, newest first and grouped by Today, Yesterday, and Earlier, with readable titles and a search box. Click a conversation to reopen it with its full history. Conversations that have branches show an arrow that expands each version, and you click a version to switch to it. Empty chats are left out. A small **?** note explains conversations, branches, Compact, and hidden chats.
+- **Hidden chats:** A locked **Hidden** section in the Conversations panel, protected by a PIN or passphrase (at least 4 characters). Hidden chats are encrypted on disk with a key derived from that PIN, and they never appear in the normal list, search, memory, project notes, or saved runs. The section locks again on restart, when the window is minimized, or after 10 minutes of inactivity.
+- **Off-the-record chats:** A temporary chat that is never written to disk and disappears when you close it. A small lock or eye badge in the chat header shows when a hidden or off-the-record chat is active.
+- **Longer memory and rolling compaction:** More conversation history fits in each model request, sized to the model's context window. When the active branch passes 120 entries, it is compacted automatically and the 60 most recent entries are kept, with a summary of the earlier part so plans and goals survive.
 
 ### 2. Hands-Free Voice, Wake Word & Speaker-Safe Echo Cancellation
 - **Custom identity:** Set your own assistant name, wake word, and persisted personality sliders (including humor).
@@ -18,7 +22,12 @@ It gives you a fast desktop assistant that can chat, talk hands-free over speake
 - **Speaker Mode + Real-Time Acoustic Echo Cancellation (AEC):** Built-in pure-Rust 256-tap NLMS echo canceller with double-talk detection, paired with half-duplex Speaker Mode and a room-reverb cooldown. That means you can talk to Barycenter over desktop speakers without it hearing its own voice and cutting itself off.
 
 ### 3. Autonomous Tool Loop & Safe Desktop Control
-- **Six-step tool loop:** Read-only tools run automatically so the assistant can gather context and answer in one go; mutating or sensitive actions pause for inline **Approve / Deny** confirmation.
+- **Multi-step tool loop:** Read-only tools run automatically so the assistant can gather context and answer in one go; mutating or sensitive actions pause for inline **Approve / Deny** confirmation.
+- **Tool-step limit presets:** The default is 100 tool rounds (150 tool calls) per turn. Choose 25, 50, 100, 200, or Unlimited in **Personality & Models**.
+- **Loop breaker:** Repeated identical failing or no-progress tool calls are detected and stopped, while normal edit-and-retest cycles are allowed to continue.
+- **Automatic recovery from invalid tool calls:** Malformed or cut-off tool calls are retried automatically instead of ending the turn.
+- **Silent tool narration:** Intermediate "let me check..." narration between tool steps is held back, so the chat and voice only show the final answer or a clean progress report. Tool step chips stay visible.
+- **Auto-approve toggle and tip:** **Auto-Approve All Tools** in **Personality & Models** skips approval prompts, while guardrails still block catastrophic commands. After you choose **Always Allow** on an approval prompt, a small tip points out that you can turn on auto-approve in settings, with **Open Settings** and **Don't show again** buttons.
 - **Desktop controls:** Launch installed apps, open allowlisted URIs, and focus windows cleanly across platforms.
 - **Zero console popups & zero desktop GPU load:** Runs with `--disable-gpu` so your GPU stays free for games or creative work, and Windows builds use the GUI subsystem with `CREATE_NO_WINDOW` so background helpers never flash terminal windows.
 
@@ -36,6 +45,7 @@ It gives you a fast desktop assistant that can chat, talk hands-free over speake
 
 ### 7. Agent Hub: Memory, Skills & Scheduled Jobs
 - **Memory:** Durable local facts that persist across conversations.
+- **Project memory and session search:** Project goals, plan steps, and milestones are saved automatically to small per-project files (up to 24 projects, 4 KB each) and a short **Active Projects & Plans** block is added to chat and scheduled-job prompts. The assistant can list, read, and update projects and search earlier conversations with `session_search`.
 - **Skills:** Reusable Markdown playbooks (ships with three starter skills: `daily-brief.md`, `workspace-audit.md`, and `smart-home-helper.md`, and you can add your own or share them in [community-skills/](community-skills/)).
 - **Scheduled Jobs:** Lightweight background routines that run on your schedule and store compact in-place results.
 - **Strict small-file storage caps** so memory, skills, logs, sessions, and jobs stay fast and never eat RAM or disk space.
@@ -102,7 +112,8 @@ Hard storage caps keep the footprint tiny:
 | --- | --- |
 | `sessions/*.jsonl` | 24 sessions, 300 entries, 256 KB per file |
 | `extensions/*.json` | 64 extensions, 16 KB manifest / 32 KB script, 1–60s timeout, 4,000-char output cap |
-| `runs/*.json` | 30 durable runs, 40 steps per run |
+| `runs/*.json` | 30 durable runs, 150 steps per run |
+| `projects/*.json` | 24 projects, 4 KB each |
 | `memory.json` | 500 entries, 500 chars each, oldest-entry eviction |
 | `skills/*.md` | 100 skills, 16 KB each |
 | `jobs.json` | 50 jobs, 2,000-char prompts, 1,600-char in-place `last_output` |

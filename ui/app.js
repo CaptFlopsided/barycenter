@@ -169,7 +169,7 @@
     if (titleEl) titleEl.textContent = name === "chat" ? (assistantName + " Chat") : (VIEW_TITLES[name] || assistantName);
     if (name === "fleet") loadFleet();
     if (name === "connect") { loadConnectApps(); }
-    if (name === "models") { loadLlmStatus(); loadIntegrations(); loadPersonality(); loadAssistantIdentity(); loadMicrophones(); loadDetectedBackends("settings-detect-chips"); loadAutostart(); loadPetMonitorSetting(); }
+    if (name === "models") { loadToolApprovals(); loadLlmStatus(); loadIntegrations(); loadPersonality(); loadAssistantIdentity(); loadMicrophones(); loadDetectedBackends("settings-detect-chips"); loadAutostart(); loadPetMonitorSetting(); }
     if (name === "agent") { loadAgentHub(); }
     if (name === "subagents") { loadSubagents(); }
   }
@@ -177,12 +177,12 @@
   document.querySelectorAll("[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const view = btn.dataset.view;
-      if (btn.id === "nav-new-chat") {
-        invoke("clear_chat").then(renderMessages).catch(() => {});
-      }
       switchView(view);
       if (btn.dataset.openAgentTab) openAgentTab(btn.dataset.openAgentTab);
       else if (btn.id === "nav-agent") openAgentTab("memory");
+      if (view === "chat" && !chatBusy) {
+        loadSessionState(true);
+      }
     });
   });
 
@@ -614,6 +614,9 @@
   function renderMessages(messages) {
     const list = $("messages-list");
     const hero = $("hero-empty");
+    const pendingApprovals = chatBusy
+      ? Array.from(list.querySelectorAll(".approval-card")).filter(card => card.querySelector(".approval-actions"))
+      : [];
     streamBubble = null;
     streamBody = null;
     if (!messages || messages.length === 0) {
@@ -623,9 +626,19 @@
     }
     hero.style.display = "none";
     const frag = document.createDocumentFragment();
-    for (const m of messages) frag.appendChild(buildMessageEl(m));
+    let latestAssistant = null;
+    for (const m of messages) {
+      const el = buildMessageEl(m);
+      if ((m.role || "assistant") === "assistant" && m.kind !== "compaction") latestAssistant = el;
+      frag.appendChild(el);
+    }
+    if (latestAssistant) latestAssistant.classList.add("latest-assistant");
     list.innerHTML = "";
     list.appendChild(frag);
+    if (pendingApprovals.length) {
+      ensureStreamBubble();
+      for (const card of pendingApprovals) streamApprovalsEl.appendChild(card);
+    }
     stickToBottom = true;
     scrollChatIfPinned();
   }
@@ -672,7 +685,17 @@
     const status = step.status || "running";
     pill.className = "tool-pill " + status;
     const ico = status === "done" ? "✓" : status === "error" || status === "denied" ? "✕" : status === "awaiting_approval" ? "!" : "⋯";
-    pill.textContent = ico + " " + (step.summary || step.tool || "tool");
+    const text = step.summary || step.tool || "tool";
+    const autoIndex = text.lastIndexOf(" · Auto-approved (");
+    if (autoIndex >= 0) {
+      pill.textContent = ico + " " + text.slice(0, autoIndex);
+      const note = document.createElement("span");
+      note.className = "tool-auto-approved";
+      note.textContent = text.slice(autoIndex + 3);
+      pill.appendChild(note);
+    } else {
+      pill.textContent = ico + " " + text;
+    }
     scrollChatIfPinned();
   }
 
@@ -699,31 +722,59 @@
     btnApprove.className = "primary-btn";
     btnApprove.textContent = "Approve";
 
+    const btnAlways = document.createElement("button");
+    btnAlways.type = "button";
+    btnAlways.className = "ghost-btn approval-always-btn";
+    btnAlways.textContent = req.always_label || ("Always Approve " + req.tool);
+
     const btnDeny = document.createElement("button");
     btnDeny.type = "button";
     btnDeny.className = "ghost-btn";
     btnDeny.textContent = "Deny";
 
-    const resolve = async (approved) => {
-      btnApprove.disabled = true;
-      btnDeny.disabled = true;
+    const buttons = [btnApprove, btnAlways, btnDeny];
+    const resolve = async (approved, always = false) => {
+      buttons.forEach(btn => { btn.disabled = true; });
       try {
-        await invoke("approve_tool_call", { id: req.id, approved });
-        title.textContent = (approved ? "Approved: " : "Denied: ") + (req.summary || req.tool);
+        const resolved = always
+          ? await invoke("approve_tool_call_always", { id: req.id })
+          : await invoke("approve_tool_call", { id: req.id, approved });
+        if (resolved === false) {
+          title.textContent = "This approval request is no longer active: " + (req.summary || req.tool);
+        } else {
+          title.textContent = (always ? "Always approved: " : approved ? "Approved: " : "Denied: ") + (req.summary || req.tool);
+          if (always) {
+            loadToolApprovals();
+            maybeShowAutoApproveTip("always");
+          }
+        }
         actions.remove();
+        scope.remove();
       } catch (e) {
+        buttons.forEach(btn => { btn.disabled = false; });
         showToast("Approval error: " + e);
       }
     };
     btnApprove.addEventListener("click", () => resolve(true));
+    btnAlways.addEventListener("click", () => resolve(true, true));
     btnDeny.addEventListener("click", () => resolve(false));
 
+    const scope = document.createElement("div");
+    scope.className = "approval-scope";
+    scope.textContent = req.always_description || "";
+
     actions.appendChild(btnApprove);
+    if (req.always_label) actions.appendChild(btnAlways);
     actions.appendChild(btnDeny);
     card.appendChild(title);
     card.appendChild(details);
     card.appendChild(actions);
+    if (req.always_label && req.always_description) card.appendChild(scope);
     streamApprovalsEl.appendChild(card);
+    maybeShowAutoApproveTip("prompt");
+    if (typeof card.scrollIntoView === "function") {
+      card.scrollIntoView({ block: "nearest" });
+    }
     scrollChatIfPinned();
   }
 
@@ -777,6 +828,10 @@
       ensureStreamBubble();
       scheduleStreamPaint();
     });
+    ev.listen("chat-stream-reset", () => {
+      streamText = "";
+      scheduleStreamPaint();
+    });
     ev.listen("chat-stream-delta", (e) => {
       const piece = typeof e.payload === "string" ? e.payload : "";
       if (!piece) return;
@@ -785,7 +840,17 @@
       scheduleStreamPaint();
     });
     ev.listen("chat-stream-done", (e) => {
-      if (streamSource !== "handsfree") return;
+      if (streamSource !== "handsfree") {
+        const reply = e && e.payload;
+        if (reply && typeof reply.text === "string") {
+          streamText = reply.text;
+          if (streamRaf) { cancelAnimationFrame(streamRaf); streamRaf = 0; }
+          if (streamBody) {
+            streamBody.innerHTML = streamText ? renderMarkdown(streamText) : "";
+          }
+        }
+        return;
+      }
       if (streamRaf) { cancelAnimationFrame(streamRaf); streamRaf = 0; }
       streamBubble = null;
       streamBody = null;
@@ -796,9 +861,9 @@
         renderMessages(reply.messages);
       }
     });
-    ev.listen("chat-stream-error", () => {
+    ev.listen("chat-stream-error", (e) => {
       if (streamSource !== "handsfree") return;
-      if (streamRaf) { cancelAnimationFrame(streamRaf); streamRaf = 0; }
+      showChatError(e && e.payload ? e.payload : "Unknown error");
       streamBubble = null;
       streamBody = null;
       setStreamingUi(false);
@@ -807,7 +872,11 @@
       setSpeakingUi(!!(e && e.payload));
     });
     ev.listen("agent-tool-step", (e) => {
-      if (e && e.payload) upsertToolStepPill(e.payload);
+      if (e && e.payload) {
+        streamText = "";
+        upsertToolStepPill(e.payload);
+        scheduleStreamPaint();
+      }
     });
     ev.listen("agent-approval-request", (e) => {
       if (e && e.payload) renderApprovalCard(e.payload);
@@ -826,6 +895,28 @@
         loadJobs();
       }
     });
+  }
+
+  function showChatError(error) {
+    if (streamRaf) { cancelAnimationFrame(streamRaf); streamRaf = 0; }
+    ensureStreamBubble();
+    if (streamText) streamBody.innerHTML = renderMarkdown(streamText);
+    else streamBody.textContent = "";
+    const notice = document.createElement("div");
+    notice.className = "chat-error";
+    notice.setAttribute("role", "alert");
+    notice.textContent = "Couldn't get a reply: " + String(error || "Unknown error");
+    streamBody.appendChild(notice);
+    for (const card of streamBubble.querySelectorAll(".approval-card")) {
+      const actions = card.querySelector(".approval-actions");
+      if (actions) actions.remove();
+    }
+    streamBubble.classList.remove("streaming");
+    streamBubble.classList.add("latest-assistant");
+    const previous = streamBubble.querySelector(".msg-actions");
+    if (previous) previous.remove();
+    streamBubble.appendChild(messageActions("assistant", streamBody.textContent || "", null));
+    scrollChatIfPinned();
   }
 
   async function sendChatMessage(text, opts) {
@@ -847,14 +938,28 @@
     bindStreamListeners();
     try {
       const reply = await invoke("send_chat_stream", { prompt, speak: shouldSpeak, sttMs });
+      if (!reply) throw new Error("Barycenter returned no response.");
       lastReplySpeech = reply.speech || reply.text || "";
       if (streamRaf) { cancelAnimationFrame(streamRaf); streamRaf = 0; }
-      renderMessages(reply.messages);
-    } catch (e) {
-      if (streamBubble && !streamText && streamBody) {
-        streamBody.textContent = "Couldn't get a reply: " + e;
+      setStreamingUi(false);
+      if (Array.isArray(reply.messages)) {
+        renderMessages(reply.messages);
+      } else if (reply.text) {
+        ensureStreamBubble();
+        streamBody.innerHTML = renderMarkdown(reply.text);
         streamBubble.classList.remove("streaming");
+        streamBubble.classList.add("latest-assistant");
+        streamBubble.appendChild(messageActions("assistant", reply.text, null));
       }
+      if (reply.cancelled && !(reply.text || "").trim()) {
+        ensureStreamBubble();
+        streamBody.textContent = "Request cancelled.";
+        streamBubble.classList.remove("streaming");
+      } else if (!reply.cancelled && !(reply.text || "").trim()) {
+        showChatError("Barycenter returned an empty response. Please try again.");
+      }
+    } catch (e) {
+      showChatError(e);
       showToast("Chat error: " + e);
     } finally {
       setStreamingUi(false);
@@ -1014,6 +1119,17 @@
       if ($("llm-custom-url")) $("llm-custom-url").value = st.config.custom_openai.base_url;
       if ($("llm-custom-model")) $("llm-custom-model").value = st.config.custom_openai.model;
       applySetupVisibility(!!st.needs_setup);
+      if ($("tool-step-limit-select")) {
+        const limitVal = String(st.config.max_tool_rounds !== undefined ? st.config.max_tool_rounds : 100);
+        const sel = $("tool-step-limit-select");
+        if (!Array.from(sel.options).some((o) => o.value === limitVal)) {
+          const opt = document.createElement("option");
+          opt.value = limitVal;
+          opt.textContent = limitVal + " rounds (Custom)";
+          sel.appendChild(opt);
+        }
+        sel.value = limitVal;
+      }
     } catch (e) {
       showToast("Model config load error: " + e);
     }
@@ -1165,6 +1281,178 @@
     }
   });
 
+  if ($("tool-step-limit-select")) {
+    $("tool-step-limit-select").addEventListener("change", async () => {
+      const val = parseInt($("tool-step-limit-select").value, 10);
+      try {
+        const st = await invoke("set_max_tool_rounds", { maxRounds: val });
+        cachedLlmConfig = st.config;
+        const label = val === 0 ? "Unlimited (loop breaker + Stop)" : val + " rounds";
+        showToast("Tool-step limit set to " + label);
+      } catch (e) {
+        showToast("Tool-step limit error: " + e);
+      }
+    });
+  }
+
+
+  // --- Auto-approve tip popup ---
+  // Shown at most once per app session when an approval prompt appears (or right
+  // after Always Approve), only while Auto-Approve All Tools is off. "Don't show
+  // again" is persisted in ui_prefs.json.
+  let autoApproveTipShownThisSession = false;
+  let autoApproveTipDismissedForever = null;
+  let autoApproveTipTimer = null;
+
+  async function autoApproveTipDismissed() {
+    if (autoApproveTipDismissedForever !== null) return autoApproveTipDismissedForever;
+    try {
+      autoApproveTipDismissedForever = (await invoke("get_ui_pref", { key: "auto_approve_tip_dismissed" })) === true;
+    } catch (_) {
+      autoApproveTipDismissedForever = false;
+    }
+    return autoApproveTipDismissedForever;
+  }
+
+  function hideAutoApproveTip() {
+    const tip = $("auto-approve-tip");
+    if (tip) tip.hidden = true;
+    clearTimeout(autoApproveTipTimer);
+  }
+
+  async function maybeShowAutoApproveTip(reason) {
+    const tip = $("auto-approve-tip");
+    if (!tip || autoApproveTipShownThisSession) return;
+    autoApproveTipShownThisSession = true;
+    if (await autoApproveTipDismissed()) return;
+    let autoAll = false;
+    try {
+      const data = await invoke("list_tool_approvals");
+      autoAll = !!(data && data.auto_approve_all);
+    } catch (_) {}
+    if (autoAll) {
+      autoApproveTipShownThisSession = false;
+      return;
+    }
+    if (autoApproveTipDismissedForever) return;
+    tip.dataset.reason = reason || "prompt";
+    tip.hidden = false;
+    clearTimeout(autoApproveTipTimer);
+    autoApproveTipTimer = setTimeout(hideAutoApproveTip, 20000);
+    diag("AUTO_APPROVE_TIP_SHOWN reason=" + (reason || "prompt"));
+  }
+
+  function highlightAutoApproveToggle() {
+    const toggle = $("tool-auto-approve-all");
+    if (!toggle) return;
+    const target = toggle.closest("label") || toggle;
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+    target.classList.remove("auto-approve-tip-highlight");
+    void target.offsetWidth;
+    target.classList.add("auto-approve-tip-highlight");
+    setTimeout(() => target.classList.remove("auto-approve-tip-highlight"), 4000);
+    try { toggle.focus({ preventScroll: true }); } catch (_) {}
+  }
+
+  if ($("auto-approve-tip-settings")) {
+    $("auto-approve-tip-settings").addEventListener("click", () => {
+      hideAutoApproveTip();
+      switchView("models");
+      setTimeout(highlightAutoApproveToggle, 150);
+    });
+    $("auto-approve-tip-never").addEventListener("click", async () => {
+      hideAutoApproveTip();
+      autoApproveTipDismissedForever = true;
+      try { await invoke("set_ui_pref", { key: "auto_approve_tip_dismissed", value: true }); } catch (_) {}
+    });
+    $("auto-approve-tip-close").addEventListener("click", hideAutoApproveTip);
+  }
+  if ($("tool-auto-approve-all")) {
+    $("tool-auto-approve-all").addEventListener("change", (e) => {
+      if (e.target.checked) hideAutoApproveTip();
+    });
+  }
+
+  // --- Tool Auto-Approvals ---
+  let toolApprovalsBusy = false;
+  function approvalRuleLabel(rule) {
+    const scope = rule.scope || "";
+    if (scope.startsWith("ssh:")) return "SSH · " + scope.slice(4);
+    if (scope.startsWith("command:")) {
+      return "Shell command · " + scope.slice(8).replace(/ #[0-9a-f]{64}$/, "");
+    }
+    if (scope) return rule.tool + " · " + scope;
+    return rule.tool === "run_shell" ? "All shell commands" : "All " + rule.tool + " actions";
+  }
+
+  function renderToolApprovals(data) {
+    const toggle = $("tool-auto-approve-all");
+    const list = $("tool-approvals-list");
+    const clear = $("btn-clear-tool-approvals");
+    if (!toggle || !list || !clear) return;
+    const rules = Array.isArray(data.rules) ? data.rules : [];
+    toggle.checked = !!data.auto_approve_all;
+    toggle.disabled = false;
+    list.textContent = "";
+    if (!rules.length) {
+      const empty = document.createElement("div");
+      empty.className = "muted tool-approvals-empty";
+      empty.textContent = "No saved rules. Choose Always Approve on a tool request in Chat.";
+      list.appendChild(empty);
+    }
+    for (const rule of rules) {
+      const row = document.createElement("div");
+      row.className = "tool-approval-row";
+      const label = document.createElement("span");
+      label.textContent = approvalRuleLabel(rule);
+      label.title = label.textContent;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "ghost-btn session-btn";
+      remove.textContent = "Remove";
+      remove.addEventListener("click", () => changeToolApprovals("remove_tool_approval", { rule }));
+      row.appendChild(label);
+      row.appendChild(remove);
+      list.appendChild(row);
+    }
+    clear.hidden = rules.length === 0;
+    $("tool-approvals-status").textContent = "";
+  }
+
+  async function loadToolApprovals() {
+    try {
+      renderToolApprovals(await invoke("list_tool_approvals"));
+    } catch (e) {
+      const status = $("tool-approvals-status");
+      if (status) status.textContent = "Could not load tool approvals: " + e;
+    }
+  }
+
+  async function changeToolApprovals(command, args = {}) {
+    if (toolApprovalsBusy) {
+      await loadToolApprovals();
+      return;
+    }
+    toolApprovalsBusy = true;
+    try {
+      renderToolApprovals(await invoke(command, args));
+    } catch (e) {
+      await loadToolApprovals();
+      $("tool-approvals-status").textContent = "Could not save tool approvals: " + e;
+    } finally {
+      toolApprovalsBusy = false;
+    }
+  }
+
+  $("tool-auto-approve-all").addEventListener("change", async (e) => {
+    const enabled = !!e.target.checked;
+    await changeToolApprovals("set_auto_approve_all", { enabled });
+    showToast(enabled ? "Auto-Approve All Tools enabled" : "Auto-Approve All Tools disabled");
+  });
+  $("btn-clear-tool-approvals").addEventListener("click", () => {
+    changeToolApprovals("clear_tool_approvals");
+  });
+
   // --- Workspace & Native Coding Tools ---
   $("btn-code-list").addEventListener("click", async () => {
     const dir = $("code-root-input").value.trim();
@@ -1240,6 +1528,7 @@
   loadLlmStatus();
   loadIntegrations();
   loadPersonality();
+  loadToolApprovals();
   loadMicrophones();
   loadSubagents();
   invoke("get_messages").then(renderMessages).catch(() => {});
@@ -2046,86 +2335,133 @@
 
 
   // === Branching JSONL Sessions UI ===
-  async function loadSessionState(syncChat = false) {
-    try {
-      const st = await invoke("session_get_state");
-      if (!st) return;
-      const sessSel = $("session-select");
-      if (sessSel) {
-        sessSel.innerHTML = "";
-        for (const s of (st.sessions || [])) {
-          const opt = document.createElement("option");
-          opt.value = s.id;
-          opt.textContent = s.title || s.id;
-          if (s.id === st.session_id) opt.selected = true;
-          sessSel.appendChild(opt);
-        }
-      }
-      const brSel = $("branch-select");
-      if (brSel) {
-        brSel.innerHTML = "";
-        for (const b of (st.branches || [])) {
-          const opt = document.createElement("option");
-          opt.value = b.name;
-          opt.textContent = b.name + " (" + (b.message_count || 0) + ")";
-          if (b.is_active) opt.selected = true;
-          brSel.appendChild(opt);
-        }
-      }
-      if (syncChat) {
-        const msgs = await invoke("get_messages");
-        renderMessages(msgs || []);
-      }
-    } catch (_) {}
+  let sessionQueue = Promise.resolve();
+
+  function queueSessionAction(action) {
+    const result = sessionQueue.then(action, action);
+    sessionQueue = result.catch(() => {});
+    return result;
   }
 
-  async function forkFromMessage(entryId) {
-    try {
-      const st = await invoke("session_fork", { entryId, branchName: null });
-      showToast("Forked new branch: " + (st && st.active_branch ? st.active_branch : "branch"));
-      await loadSessionState(true);
-    } catch (e) {
-      showToast("Fork error: " + e);
+  function messagesFromSessionState(st) {
+    return (st.entries || [])
+      .filter((e) => e.kind !== "branch_label" && e.kind !== "compaction")
+      .map((e) => {
+        const date = new Date(e.timestamp);
+        const timestamp = Number.isNaN(date.getTime())
+          ? ""
+          : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+        return { id: e.id, role: e.role, content: e.content, timestamp };
+      });
+  }
+
+  async function renderSessionState(syncChat = false, fallbackState = null) {
+    const st = await invoke("session_get_state");
+    if (!st) return;
+    const sessSel = $("session-select");
+    if (sessSel) {
+      sessSel.innerHTML = "";
+      for (const s of (st.sessions || [])) {
+        const opt = document.createElement("option");
+        opt.value = s.id;
+        opt.textContent = s.title || s.id;
+        if (s.id === st.session_id) opt.selected = true;
+        sessSel.appendChild(opt);
+      }
+      sessSel.value = st.session_id;
+    }
+    const brSel = $("branch-select");
+    if (brSel) {
+      brSel.innerHTML = "";
+      for (const b of (st.branches || [])) {
+        const opt = document.createElement("option");
+        opt.value = b.name;
+        opt.textContent = b.name + " (" + (b.message_count || 0) + ")";
+        if (b.is_active) opt.selected = true;
+        brSel.appendChild(opt);
+      }
+    }
+    if (syncChat) {
+      let msgs = null;
+      let loadError = null;
+      try {
+        msgs = await invoke("get_messages");
+      } catch (e) {
+        loadError = e;
+      }
+      if (!Array.isArray(msgs) || msgs.length === 0) {
+        let fallback = messagesFromSessionState(st);
+        if (!fallback.length && fallbackState && fallbackState.session_id === st.session_id) {
+          fallback = messagesFromSessionState(fallbackState);
+        }
+        if (fallback.length) msgs = fallback;
+        else if (loadError) throw loadError;
+      }
+      renderMessages(msgs || []);
+      diag("SESSION_RENDERED id=" + st.session_id + " messages=" + (msgs || []).length);
+      if (typeof refreshHistory === "function") refreshHistory();
     }
   }
 
-  if ($("session-select")) {
-    $("session-select").addEventListener("change", async () => {
-      const sid = $("session-select").value;
-      if (!sid) return;
+  function loadSessionState(syncChat = false) {
+    return queueSessionAction(async () => {
       try {
-        await invoke("session_switch", { sessionId: sid });
-        await loadSessionState(true);
-      } catch (e) { showToast("Switch session error: " + e); }
+        await renderSessionState(syncChat);
+      } catch (e) {
+        diag("SESSION_LOAD_ERROR");
+        showToast("Load chat error: " + e);
+      }
+    });
+  }
+
+  function changeSession(command, args, errorLabel, successMessage = null) {
+    return queueSessionAction(async () => {
+      try {
+        const st = await invoke(command, args);
+        switchView("chat");
+        await renderSessionState(true, st);
+        if (successMessage) showToast(successMessage);
+        return st;
+      } catch (e) {
+        showToast(errorLabel + ": " + e);
+        try { await renderSessionState(false); } catch (_) {}
+        return null;
+      }
+    });
+  }
+
+  function selectSession(sid) {
+    if (!sid) return Promise.resolve(null);
+    return changeSession("session_switch", { sessionId: sid }, "Switch session error");
+  }
+
+  async function forkFromMessage(entryId) {
+    const st = await changeSession("session_fork", { entryId, branchName: null }, "Fork error");
+    if (st) showToast("Forked new branch: " + (st.active_branch || "branch"));
+  }
+
+  if ($("session-select")) {
+    $("session-select").addEventListener("change", () => {
+      selectSession($("session-select").value);
     });
   }
   if ($("branch-select")) {
-    $("branch-select").addEventListener("change", async () => {
+    $("branch-select").addEventListener("change", () => {
       const bname = $("branch-select").value;
       if (!bname) return;
-      try {
-        await invoke("session_switch_branch", { branchName: bname });
-        await loadSessionState(true);
-        showToast("Switched to branch: " + bname);
-      } catch (e) { showToast("Switch branch error: " + e); }
+      changeSession("session_switch_branch", { branchName: bname }, "Switch branch error", "Switched to branch: " + bname);
     });
   }
-  if ($("btn-session-new")) {
-    $("btn-session-new").addEventListener("click", async () => {
-      try {
-        await invoke("session_new", { title: null });
-        await loadSessionState(true);
-        showToast("Started fresh session");
-      } catch (e) { showToast("New session error: " + e); }
-    });
+  for (const id of ["btn-session-new", "nav-new-chat"]) {
+    if ($(id)) {
+      $(id).addEventListener("click", () => {
+        changeSession("session_new", { title: null }, "New session error", "Started fresh session");
+      });
+    }
   }
   if ($("btn-session-compact")) {
-    $("btn-session-compact").addEventListener("click", async () => {
-      try {
-        await invoke("session_compact", { keepRecent: 6 });
-        await loadSessionState(true);
-        showToast("Compacted active branch");
-      } catch (e) { showToast("Compact error: " + e); }
+    $("btn-session-compact").addEventListener("click", () => {
+      changeSession("session_compact", { keepRecent: 6 }, "Compact error", "Compacted active branch");
     });
   }
 
@@ -2451,5 +2787,437 @@
   loadPetScale();
   loadAudioMode();
 
+
+  // === Conversation history panel, hidden chats, off-the-record ===
+  const historyState = {
+    open: false,
+    query: "",
+    view: null,
+    expanded: new Set(),
+    pendingHiddenAction: null,
+    searchTimer: null,
+  };
+
+  function historyDate(iso) {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function historyGroupName(iso) {
+    const d = historyDate(iso);
+    if (!d) return "Earlier";
+    const now = new Date();
+    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    if (d.getTime() >= startToday) return "Today";
+    if (d.getTime() >= startToday - 86400000) return "Yesterday";
+    return "Earlier";
+  }
+
+  function historyWhen(iso) {
+    const d = historyDate(iso);
+    if (!d) return "";
+    const group = historyGroupName(iso);
+    const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (group === "Today" || group === "Yesterday") return time;
+    return d.toLocaleDateString([], { month: "short", day: "numeric" }) + ", " + time;
+  }
+
+  function branchWhen(iso) {
+    const d = historyDate(iso);
+    return d ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+  }
+
+  async function refreshHistory() {
+    try {
+      const unlocked = !!(historyState.view && historyState.view.hidden_unlocked);
+      historyState.view = await invoke("history_list", {
+        query: historyState.query || null,
+        includeHidden: unlocked || undefined,
+      });
+      // Keep hidden list if unlocked.
+      if (historyState.view && historyState.view.hidden_unlocked && !unlocked) {
+        historyState.view = await invoke("history_list", { query: historyState.query || null, includeHidden: true });
+      }
+      renderHistoryPanel();
+      updatePrivacyIndicators();
+    } catch (e) {
+      const list = $("history-list");
+      if (list) list.textContent = "Could not load conversations: " + e;
+    }
+  }
+
+  function updatePrivacyIndicators() {
+    const v = historyState.view;
+    const badge = $("privacy-badge");
+    const label = $("current-conversation-label");
+    const offBtn = $("btn-offrecord");
+    if (!v) return;
+    if (badge) {
+      if (v.privacy === "hidden") {
+        badge.hidden = false;
+        badge.className = "privacy-badge hidden-chat";
+        badge.textContent = "\uD83D\uDD12 Hidden chat";
+        badge.title = "This conversation is hidden: encrypted on disk and not shown in the normal list, search, memory, or saved runs.";
+      } else if (v.privacy === "offrecord") {
+        badge.hidden = false;
+        badge.className = "privacy-badge offrecord";
+        badge.textContent = "\uD83D\uDC41 Off-the-record";
+        badge.title = "This temporary chat is never written to disk and disappears when closed.";
+      } else {
+        badge.hidden = true;
+      }
+    }
+    if (offBtn) {
+      offBtn.textContent = v.privacy === "offrecord" ? "Close off-the-record" : "Off-the-record";
+    }
+    if (label) {
+      const all = (v.conversations || []).concat(v.hidden || []);
+      const active = all.find((c) => c.is_active);
+      if (v.privacy === "offrecord") label.textContent = "Temporary chat (not saved)";
+      else if (active) {
+        const multi = (active.branches || []).length > 1;
+        const br = multi ? (active.branches.find((b) => b.is_active) || {}) : null;
+        label.textContent = active.title + (br && br.name !== "main" ? " \u203A " + br.label : "");
+      } else label.textContent = v.privacy === "normal" ? "New conversation" : "";
+    }
+  }
+
+  function buildHistoryItem(c) {
+    const item = document.createElement("div");
+    item.className = "history-item" + (c.is_active ? " active" : "");
+    const row = document.createElement("div");
+    row.className = "history-row";
+    const branches = Array.isArray(c.branches) ? c.branches : [];
+    const multi = branches.length > 1;
+    const key = (c.hidden ? "h:" : "n:") + c.id;
+    const expand = document.createElement("button");
+    expand.type = "button";
+    expand.className = "history-expand" + (multi ? "" : " placeholder");
+    const isOpen = historyState.expanded.has(key) || (c.is_active && multi);
+    expand.textContent = isOpen ? "\u25BE" : "\u25B8";
+    expand.title = multi ? "Show alternate versions (branches) of this conversation" : "";
+    if (multi) {
+      expand.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (historyState.expanded.has(key)) historyState.expanded.delete(key);
+        else historyState.expanded.add(key);
+        renderHistoryPanel();
+      });
+    }
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "history-open";
+    const title = document.createElement("div");
+    title.className = "history-title";
+    title.textContent = c.title || "Untitled conversation";
+    const meta = document.createElement("div");
+    meta.className = "history-meta";
+    const count = c.message_count || 0;
+    meta.textContent = historyWhen(c.updated_at) + " \u00B7 " + count + (count === 1 ? " message" : " messages")
+      + (multi ? " \u00B7 " + branches.length + " versions" : "");
+    if (c.snippet) meta.textContent += " \u00B7 \u2026" + c.snippet;
+    open.title = (c.title || "") + "\nLast updated " + (historyDate(c.updated_at) ? historyDate(c.updated_at).toLocaleString() : "");
+    open.appendChild(title);
+    open.appendChild(meta);
+    open.addEventListener("click", () => openHistoryConversation(c.id, null, !!c.hidden));
+    const actions = document.createElement("div");
+    actions.className = "history-item-actions";
+    const rename = document.createElement("button");
+    rename.type = "button";
+    rename.textContent = "Rename";
+    rename.title = "Rename this conversation";
+    rename.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const name = window.prompt("New name for this conversation:", c.title || "");
+      if (name === null || !name.trim()) return;
+      try {
+        await invoke("history_rename", { sessionId: c.id, title: name.trim() });
+        await refreshHistory();
+      } catch (err) { showToast("Rename error: " + err); }
+    });
+    const del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "Delete";
+    del.title = "Delete this conversation permanently";
+    del.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!window.confirm("Delete \"" + (c.title || "this conversation") + "\" permanently?")) return;
+      try {
+        await invoke("history_delete", { sessionId: c.id });
+        await loadSessionState(true);
+        await refreshHistory();
+      } catch (err) { showToast("Delete error: " + err); }
+    });
+    actions.appendChild(rename);
+    if (c.is_active && !c.hidden && (historyState.view || {}).privacy === "normal") {
+      const hide = document.createElement("button");
+      hide.type = "button";
+      hide.textContent = "Hide";
+      hide.title = "Move this conversation to Hidden (encrypted, PIN-locked)";
+      hide.addEventListener("click", (e) => {
+        e.stopPropagation();
+        withHiddenUnlocked(async () => {
+          try {
+            await invoke("hidden_hide_current");
+            await loadSessionState(true);
+            await refreshHistory();
+            showToast("Conversation moved to Hidden");
+          } catch (err) { showToast("Hide error: " + err); }
+        });
+      });
+      actions.appendChild(hide);
+    }
+    if (c.is_active && c.hidden) {
+      const unhide = document.createElement("button");
+      unhide.type = "button";
+      unhide.textContent = "Unhide";
+      unhide.title = "Move this hidden chat back to the normal list";
+      unhide.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        try {
+          await invoke("hidden_unhide_current");
+          await loadSessionState(true);
+          await refreshHistory();
+        } catch (err) { showToast("Unhide error: " + err); }
+      });
+      actions.appendChild(unhide);
+    }
+    actions.appendChild(del);
+    row.appendChild(expand);
+    row.appendChild(open);
+    row.appendChild(actions);
+    item.appendChild(row);
+    if (multi && isOpen) {
+      const wrap = document.createElement("div");
+      wrap.className = "history-branches";
+      for (const b of branches) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "history-branch" + (c.is_active && b.is_active ? " active" : "");
+        let text = b.label || b.name;
+        if (b.name !== "main" && b.started_at) {
+          text = text.replace(/^Edited/, "Edited at " + branchWhen(b.started_at));
+        }
+        btn.textContent = (c.is_active && b.is_active ? "\u2713 " : "") + text + " (" + (b.message_count || 0) + ")";
+        btn.title = b.name === "main"
+          ? "The original version of this conversation"
+          : "An alternate version created by forking from an earlier message";
+        btn.addEventListener("click", () => openHistoryConversation(c.id, b.name, !!c.hidden));
+        wrap.appendChild(btn);
+      }
+      item.appendChild(wrap);
+    }
+    return item;
+  }
+
+  function renderHistoryPanel() {
+    const v = historyState.view;
+    const list = $("history-list");
+    if (!v || !list) return;
+    list.textContent = "";
+    const convs = v.conversations || [];
+    if (!convs.length) {
+      const empty = document.createElement("div");
+      empty.className = "history-empty";
+      empty.textContent = historyState.query ? "No conversations match your search." : "No saved conversations yet.";
+      list.appendChild(empty);
+    }
+    let lastGroup = "";
+    for (const c of convs) {
+      const g = historyGroupName(c.updated_at);
+      if (g !== lastGroup) {
+        const label = document.createElement("div");
+        label.className = "history-group-label";
+        label.textContent = g;
+        list.appendChild(label);
+        lastGroup = g;
+      }
+      list.appendChild(buildHistoryItem(c));
+    }
+    const hiddenList = $("hidden-list");
+    const lockBtn = $("btn-hidden-lock");
+    const toggle = $("btn-hidden-toggle");
+    if (hiddenList) {
+      hiddenList.textContent = "";
+      if (v.hidden_unlocked) {
+        for (const c of (v.hidden || [])) hiddenList.appendChild(buildHistoryItem(c));
+        if (!(v.hidden || []).length) {
+          const empty = document.createElement("div");
+          empty.className = "history-empty";
+          empty.textContent = "No hidden chats yet.";
+          hiddenList.appendChild(empty);
+        }
+      }
+    }
+    if (lockBtn) lockBtn.hidden = !v.hidden_unlocked;
+    if (toggle) toggle.innerHTML = v.hidden_unlocked ? "\uD83D\uDD13 Hidden (unlocked)" : "\uD83D\uDD12 Hidden";
+  }
+
+  async function openHistoryConversation(id, branch, hidden) {
+    if (chatBusy) return showToast("Wait for the current reply to finish, or stop it, before switching conversations.");
+    try {
+      await invoke("history_open", { sessionId: id, branch: branch || null, hidden: !!hidden });
+      switchView("chat");
+      await loadSessionState(true);
+      await refreshHistory();
+    } catch (e) {
+      showToast("Open conversation error: " + e);
+    }
+  }
+
+  function setHistoryOpen(open) {
+    historyState.open = open;
+    const panel = $("history-panel");
+    if (panel) panel.hidden = !open;
+    const btn = $("btn-history-toggle");
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      refreshHistory();
+      const s = $("history-search");
+      if (s) setTimeout(() => s.focus(), 50);
+    }
+  }
+
+  function showHiddenUnlock(action) {
+    historyState.pendingHiddenAction = action || null;
+    const form = $("hidden-unlock-form");
+    if (!form) return;
+    const pinSet = !historyState.view || historyState.view.pin_set;
+    form.hidden = false;
+    $("hidden-unlock-hint").textContent = pinSet
+      ? "Enter your PIN or passphrase to open Hidden chats."
+      : "First time: choose a PIN or passphrase (at least 4 characters) to protect Hidden chats.";
+    $("hidden-pin-confirm").hidden = !!pinSet;
+    $("btn-hidden-unlock").textContent = pinSet ? "Unlock" : "Set PIN & Unlock";
+    $("hidden-unlock-error").textContent = "";
+    $("hidden-pin-input").value = "";
+    $("hidden-pin-confirm").value = "";
+    setTimeout(() => $("hidden-pin-input").focus(), 50);
+  }
+
+  async function withHiddenUnlocked(action) {
+    await refreshHistory();
+    if (historyState.view && historyState.view.hidden_unlocked) return action();
+    if (!historyState.open) setHistoryOpen(true);
+    showHiddenUnlock(action);
+  }
+
+  async function submitHiddenUnlock() {
+    const pin = $("hidden-pin-input").value;
+    const pinSet = !historyState.view || historyState.view.pin_set;
+    try {
+      if (!pinSet) {
+        if (pin !== $("hidden-pin-confirm").value) {
+          $("hidden-unlock-error").textContent = "The two entries do not match.";
+          return;
+        }
+        await invoke("hidden_set_pin", { pin });
+      } else {
+        await invoke("hidden_unlock", { pin });
+      }
+      $("hidden-pin-input").value = "";
+      $("hidden-pin-confirm").value = "";
+      $("hidden-unlock-form").hidden = true;
+      await refreshHistory();
+      const action = historyState.pendingHiddenAction;
+      historyState.pendingHiddenAction = null;
+      if (action) await action();
+    } catch (e) {
+      $("hidden-unlock-error").textContent = String(e);
+    }
+  }
+
+  async function startOffRecord() {
+    const v = historyState.view;
+    try {
+      if (v && v.privacy === "offrecord") {
+        await invoke("private_leave");
+        showToast("Off-the-record chat closed and discarded");
+      } else {
+        if (v && v.privacy === "hidden" && !window.confirm("Leave the hidden chat and start an off-the-record chat?")) return;
+        await invoke("offrecord_start");
+        showToast("Off-the-record: nothing in this chat is saved");
+      }
+      switchView("chat");
+      await loadSessionState(true);
+      await refreshHistory();
+    } catch (e) { showToast("Off-the-record error: " + e); }
+  }
+
+  if ($("btn-history-toggle")) {
+    $("btn-history-toggle").addEventListener("click", () => setHistoryOpen(!historyState.open));
+    $("btn-history-close").addEventListener("click", () => setHistoryOpen(false));
+    $("history-search").addEventListener("input", (e) => {
+      historyState.query = e.target.value || "";
+      clearTimeout(historyState.searchTimer);
+      historyState.searchTimer = setTimeout(refreshHistory, 180);
+    });
+    $("btn-history-new").addEventListener("click", () => $("btn-session-new").click());
+    $("btn-history-new-hidden").addEventListener("click", () => {
+      withHiddenUnlocked(async () => {
+        try {
+          await invoke("hidden_new");
+          switchView("chat");
+          await loadSessionState(true);
+          await refreshHistory();
+        } catch (e) { showToast("Hidden chat error: " + e); }
+      });
+    });
+    $("btn-history-offrecord").addEventListener("click", startOffRecord);
+    $("btn-offrecord").addEventListener("click", startOffRecord);
+    $("btn-hidden-toggle").addEventListener("click", () => {
+      if (historyState.view && historyState.view.hidden_unlocked) return;
+      showHiddenUnlock(null);
+    });
+    $("btn-hidden-unlock").addEventListener("click", submitHiddenUnlock);
+    $("hidden-pin-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && $("hidden-pin-confirm").hidden) submitHiddenUnlock();
+    });
+    $("hidden-pin-confirm").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") submitHiddenUnlock();
+    });
+    $("btn-hidden-cancel").addEventListener("click", () => {
+      $("hidden-unlock-form").hidden = true;
+      historyState.pendingHiddenAction = null;
+    });
+    $("btn-hidden-lock").addEventListener("click", async () => {
+      try {
+        await invoke("hidden_lock");
+        $("hidden-unlock-form").hidden = true;
+        await loadSessionState(true);
+        await refreshHistory();
+      } catch (e) { showToast("Lock error: " + e); }
+    });
+    $("btn-history-help").addEventListener("click", () => {
+      const h = $("history-help");
+      h.hidden = !h.hidden;
+    });
+    $("btn-history-help-close").addEventListener("click", () => { $("history-help").hidden = true; });
+    if (window.__TAURI__ && window.__TAURI__.event) {
+      window.__TAURI__.event.listen("privacy-locked", async () => {
+        await loadSessionState(true);
+        await refreshHistory();
+      });
+    }
+    // Idle lock: after ~10 minutes without activity the backend locks Hidden;
+    // poll so an open hidden chat leaves the screen promptly.
+    let lastUiActivity = Date.now();
+    ["mousemove", "keydown", "click"].forEach((ev) => document.addEventListener(ev, () => {
+      if (Date.now() - lastUiActivity > 30000) invoke("hidden_touch").catch(() => {});
+      lastUiActivity = Date.now();
+    }, { passive: true }));
+    setInterval(async () => {
+      const v = historyState.view;
+      if (!v || (v.privacy !== "hidden" && !v.hidden_unlocked)) return;
+      try {
+        const st = await invoke("privacy_status");
+        if (!st.hidden_unlocked) {
+          await loadSessionState(true);
+          await refreshHistory();
+        }
+      } catch (_) {}
+    }, 30000);
+    refreshHistory();
+  }
 
 })();

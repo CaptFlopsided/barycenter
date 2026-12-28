@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 /// Hard storage caps so durable run checkpoints remain small and bounded.
 pub const MAX_RUNS: usize = 30;
-pub const MAX_STEPS_PER_RUN: usize = 40;
+pub const MAX_STEPS_PER_RUN: usize = 150;
 pub const MAX_RUN_FILE_BYTES: usize = 32 * 1024;
 pub const MAX_STEP_SUMMARY_CHARS: usize = 400;
 pub const MAX_CONTEXT_SUMMARY_CHARS: usize = 1_600;
