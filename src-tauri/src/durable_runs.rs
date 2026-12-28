@@ -326,7 +326,7 @@ mod tests {
             &dir,
             &run.run_id,
             "fleet_status",
-            "Checked Halo & LinuxServer",
+            "Checked Desktop & Server",
             "done",
             Some("Summarize findings".into()),
         )
