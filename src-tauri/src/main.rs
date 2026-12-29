@@ -1259,6 +1259,13 @@ fn get_pet_bounds(app: AppHandle, state: State<AppState>) -> PetBounds {
 #[tauri::command]
 fn set_pet_position(app: AppHandle, x: i32, y: i32) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("pet") {
+        // y is the floor line the feet rest on. The Linux/macOS overlay keeps
+        // its caption headroom above that line, like the Windows native window.
+        #[cfg(not(windows))]
+        let y = {
+            let scale = app.state::<AppState>().pet.scale();
+            y - pet::scaled_pet_geometry(scale).headroom
+        };
         win.set_position(PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?;
     }
     Ok(())

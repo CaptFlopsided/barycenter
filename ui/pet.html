@@ -15,6 +15,9 @@
     #pet-canvas {
       width: 100%;
       height: 100%;
+      /* Keep the 184x210 drawing undistorted if the window manager forces a different size. */
+      object-fit: contain;
+      object-position: center bottom;
       display: block;
       cursor: grab;
     }

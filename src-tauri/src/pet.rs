@@ -158,9 +158,9 @@ pub fn minimize_to_pet(app: &AppHandle, state: &PetState) -> Result<(), String> 
     #[cfg(not(windows))]
     {
         let win = ensure_overlay_pet_window(app)?;
-        let _ = win.set_size(tauri::LogicalSize::new(geom.win_w as f64, geom.win_h as f64));
+        size_overlay_pet_window(&win, &geom);
         let _ = win.set_always_on_top(true);
-        let _ = win.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+        let _ = win.set_position(tauri::PhysicalPosition::new(target_x, overlay_window_top(target_y, scale)));
         win.show().map_err(|e| e.to_string())?;
         let _ = app.emit("pet-scale-changed", scale);
         enforce_overlay_monitor_mode(app, state);
@@ -231,6 +231,29 @@ pub fn get_pet_bounds(app: &AppHandle, state: &PetState) -> PetBounds {
     bounds
 }
 
+/// Vertical offset between the companion's floor line (where the feet rest,
+/// floor_y from get_pet_bounds) and the top of the overlay window on Linux
+/// and macOS. The Windows native window is placed at floor_y - HEADROOM, so
+/// the overlay does the same: the 26 px headroom above the robot then sits
+/// above the floor line and the feet stay grounded on the taskbar.
+#[cfg(not(windows))]
+fn overlay_window_top(floor_y: i32, scale: f32) -> i32 {
+    floor_y - scaled_pet_geometry(scale).headroom
+}
+
+/// Keep the overlay at the requested logical size. Some Linux window managers
+/// enforce a minimum width (about 200 px), which stretched the 184 px canvas
+/// horizontally and made the robot look squat and splayed. Pinning the minimum
+/// size to the requested size stops that stretch.
+#[cfg(not(windows))]
+fn size_overlay_pet_window(win: &tauri::WebviewWindow, geom: &ScaledPetGeometry) {
+    let size = tauri::LogicalSize::new(geom.win_w as f64, geom.win_h as f64);
+    let _ = win.set_min_size(Some(tauri::LogicalSize::new(1.0, 1.0)));
+    let _ = win.set_size(size);
+    let _ = win.set_min_size(Some(size));
+    let _ = win.set_max_size(Some(size));
+}
+
 #[cfg(not(windows))]
 fn ensure_overlay_pet_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
     if let Some(win) = app.get_webview_window("pet") {
@@ -239,6 +262,7 @@ fn ensure_overlay_pet_window(app: &AppHandle) -> Result<tauri::WebviewWindow, St
     tauri::WebviewWindowBuilder::new(app, "pet", tauri::WebviewUrl::App("pet.html".into()))
         .title("Barycenter Companion")
         .inner_size(184.0, 210.0)
+        .min_inner_size(1.0, 1.0)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -3002,7 +3026,7 @@ pub fn apply_pet_scale(app: &AppHandle, state: &PetState, scale: f32, announce: 
         let _ = announce;
         if let Some(win) = app.get_webview_window("pet") {
             let geom = scaled_pet_geometry(clamped);
-            let _ = win.set_size(tauri::LogicalSize::new(geom.win_w as f64, geom.win_h as f64));
+            size_overlay_pet_window(&win, &geom);
         }
     }
     let _ = app.emit("pet-scale-changed", clamped);
@@ -3242,5 +3266,22 @@ mod pet_page_tests {
         let html = include_str!("../../ui/pet.html");
         assert!(html.contains("<script src=\"pet.js\"></script>"));
         assert!(!html.contains("<\\/script>"));
+    }
+
+    /// The Linux/macOS canvas companion must use the Windows layout: the robot
+    /// is drawn 26 px lower to leave caption headroom, the canvas keeps its
+    /// aspect ratio if the window manager widens the window, and the slab
+    /// label is the engraved line rather than text wider than the slab.
+    #[test]
+    fn canvas_companion_matches_windows_layout() {
+        let js = include_str!("../../ui/pet.js");
+        let html = include_str!("../../ui/pet.html");
+        assert!(js.contains("const yoff = LOGICAL_H - 184.0;"));
+        assert!(js.contains("baseCy + yoff - p[1] * sc"));
+        assert!(js.contains("const feetY = 160.0 + yoff;"));
+        assert!(js.contains("ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);"));
+        assert!(!js.contains("fillText(\"BARYCENTER\""));
+        assert!(!js.contains("listeningOn ? \"LISTENING\""));
+        assert!(html.contains("object-fit: contain;"));
     }
 }

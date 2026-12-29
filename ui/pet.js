@@ -106,6 +106,13 @@
   let listeningOn = true;
   let clickTimer = 0;
   let captionTimer = 0;
+  // Seconds spent inside the current animation state (Windows uses the same
+  // "anim_t" clock so tricks ease in and out instead of snapping).
+  let animT = 0;
+  let animDur = 3.0;
+  let prevAnimState = animState;
+  let held = false;
+  const smooth = (x) => { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); };
 
   async function refreshBounds(syncPos = false) {
     try {
@@ -137,30 +144,38 @@
       facing = targetX >= posX ? 1 : -1;
       stateTimer = 2.5;
       caption = "ONLINE";
+      captionTimer = 2.5;
     } else if (st === State.MOONWALK) {
       const dir = posX > (minX + maxX) * 0.5 ? -1 : 1;
       facing = -dir;
       targetX = Math.max(minX + 12, Math.min(maxX - 12, posX + dir * 150));
       stateTimer = 3.0;
       caption = "ONLINE";
+      captionTimer = stateTimer + 0.4;
     } else if (st === State.LEVITATE) {
       stateTimer = 3.4;
       caption = "ZERO-G";
+      captionTimer = stateTimer + 0.4;
     } else if (st === State.SCAN) {
       stateTimer = 3.8;
       caption = "SYSTEMS NOMINAL";
+      captionTimer = stateTimer + 0.4;
     } else if (st === State.PUSHUPS) {
       stateTimer = 3.4;
       caption = "HUMOR 75%";
+      captionTimer = stateTimer + 0.4;
     } else if (st === State.DOMINO) {
       stateTimer = 3.0;
       caption = (window.__BARYCENTER_ASSISTANT_NAME || "Barycenter").toUpperCase();
+      captionTimer = stateTimer + 0.4;
     } else if (st === State.HOP) {
       stateTimer = 1.9;
       caption = "LET'S GO";
+      captionTimer = stateTimer + 0.4;
     } else if (st === State.WAVE) {
       stateTimer = 2.4;
       caption = "HELLO";
+      captionTimer = stateTimer + 0.4;
     }
   }
 
@@ -186,21 +201,106 @@
     }
   }
 
-  // Exact Pet-wheel-final.cs Paint3D
+  // 3x5 pixel font, same glyphs as the Windows companion caption.
+  const GLYPHS = {
+    A: [2, 5, 7, 5, 5], B: [6, 5, 6, 5, 6], C: [3, 4, 4, 4, 3], D: [6, 5, 5, 5, 6],
+    E: [7, 4, 6, 4, 7], F: [7, 4, 6, 4, 4], G: [3, 4, 5, 5, 3], H: [5, 5, 7, 5, 5],
+    I: [7, 2, 2, 2, 7], J: [1, 1, 1, 5, 2], K: [5, 5, 6, 5, 5], L: [4, 4, 4, 4, 7],
+    M: [5, 7, 7, 5, 5], N: [6, 5, 5, 5, 5], O: [7, 5, 5, 5, 7], P: [6, 5, 6, 4, 4],
+    Q: [7, 5, 5, 7, 1], R: [6, 5, 6, 5, 5], S: [3, 4, 2, 1, 6], T: [7, 2, 2, 2, 2],
+    U: [5, 5, 5, 5, 7], V: [5, 5, 5, 5, 2], W: [5, 5, 7, 7, 5], X: [5, 5, 2, 5, 5],
+    Y: [5, 5, 2, 2, 2], Z: [7, 1, 2, 4, 7],
+    0: [7, 5, 5, 5, 7], 1: [2, 6, 2, 2, 7], 2: [6, 1, 2, 4, 7], 3: [6, 1, 2, 1, 6],
+    4: [5, 5, 7, 1, 1], 5: [7, 4, 6, 1, 6], 6: [3, 4, 7, 5, 7], 7: [7, 1, 2, 2, 2],
+    8: [7, 5, 7, 5, 7], 9: [7, 5, 7, 1, 6],
+    "%": [5, 1, 2, 4, 5], "'": [2, 2, 0, 0, 0], "!": [2, 2, 2, 0, 2], "?": [6, 1, 2, 0, 2],
+    ".": [0, 0, 0, 0, 2], "-": [0, 0, 7, 0, 0], ":": [0, 2, 0, 2, 0],
+    "<": [1, 2, 4, 2, 1], ">": [4, 2, 1, 2, 4],
+  };
+
+  // Floating holo readout in the headroom above the robot (Windows layout:
+  // box at y=2, pixel size 2 for <= 13 chars, else 1, shrink-to-fit if long).
+  function drawCaption(text, t) {
+    if (!text) return;
+    const chars = Array.from(String(text).toUpperCase());
+    const n = chars.length;
+    if (!n) return;
+    let px = n > 13 ? 1.0 : 2.0;
+    const maxBox = LOGICAL_W - 4;
+    if (n * 4 * px - px + 10 > maxBox) px = Math.max(0.5, (maxBox - 10 + px) / (n * 4));
+    const adv = 4.0 * px;
+    const tw = n * adv - px;
+    const th = 5.0 * px;
+    const padX = 5.0, padY = 3.0;
+    const bw = tw + padX * 2.0;
+    const bh = th + padY * 2.0;
+    const bx = Math.round((LOGICAL_W - bw) * 0.5);
+    const by = 2.0;
+    ctx.save();
+    ctx.fillStyle = "rgba(6,14,22,0.843)";
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeStyle = "rgba(90,220,240,0.784)";
+    ctx.lineWidth = 1.0;
+    ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+    ctx.strokeStyle = "rgba(90,220,240,0.667)";
+    ctx.beginPath();
+    ctx.moveTo(LOGICAL_W * 0.5, by + bh);
+    ctx.lineTo(LOGICAL_W * 0.5, by + bh + 3.0);
+    ctx.stroke();
+    const flicker = 0.88 + 0.12 * Math.abs(Math.sin(t * 23.0));
+    const x0 = Math.round(bx + padX);
+    const y0 = Math.round(by + padY);
+    chars.forEach((ch, i) => {
+      const g = GLYPHS[ch] || [0, 0, 0, 0, 0];
+      for (let row = 0; row < 5; row++) {
+        for (let col = 0; col < 3; col++) {
+          if (g[row] & (1 << (2 - col))) {
+            const x = x0 + i * adv + col * px;
+            const y = y0 + row * px;
+            ctx.fillStyle = "rgba(60,200,230,0.275)";
+            ctx.fillRect(x - 0.5, y - 0.5, px + 1.0, px + 1.0);
+            ctx.fillStyle = "rgba(140,240,250," + flicker.toFixed(3) + ")";
+            ctx.fillRect(x, y, px, px);
+          }
+        }
+      }
+    });
+    ctx.restore();
+  }
+
+  // Port of the Windows native renderer (pet.rs render_barycenter_base).
   function paint3D(t) {
     const slabPitch = [0, 0, 0, 0];
     const slabLift = [0, 0, 0, 0];
     const slabRoll = [0, 0, 0, 0];
-    let bodyYawDeg = facing * 20.0 + Math.sin(t * 0.7) * 3.0;
-    let bodyPitchDeg = -6.5 + Math.cos(t * 0.5) * 1.2;
-    let bodyRollDeg = Math.sin(t * 0.6) * 0.8;
+    const slabDx = [0, 0, 0, 0];
+    const fdir = facing;
+    let bodyYawDeg = fdir * 20.0 + Math.sin(t * 0.7) * 2.5;
+    let bodyPitchDeg = -6.5 + Math.cos(t * 0.5) * 1.0;
+    let bodyRollDeg = Math.sin(t * 0.6) * 0.7;
     let bodyLift = Math.sin(t * 1.8) * 0.5;
+    let underglow = 0.0;
+    let splitGap = 0.0;
+    const at = animT;
+    const prog = animDur > 0.01 ? Math.max(0, Math.min(1, animT / animDur)) : 1.0;
 
-    if (animState === State.WALK) {
+    if (held) {
+      // Dangling: wiggle and kick the slab legs.
+      const w = Math.sin(t * 11.0);
+      const w2 = Math.sin(t * 8.0 + 1.3);
+      bodyRollDeg = 7.0 * w;
+      slabPitch[0] = 0.45 * w2;
+      slabPitch[3] = -0.45 * w2;
+      slabPitch[1] = -0.35 * w;
+      slabPitch[2] = 0.35 * w;
+      slabRoll[0] = -0.12;
+      slabRoll[3] = 0.12;
+      bodyLift = 2.0;
+    } else if (animState === State.WALK) {
       const s = Math.sin(walkCycle);
       const c = Math.cos(walkCycle);
-      const outerPitch = 0.34 * s + 0.06 * facing;
-      const innerPitch = -0.28 * s - 0.04 * facing;
+      const outerPitch = 0.34 * s + 0.06 * fdir;
+      const innerPitch = -0.28 * s - 0.04 * fdir;
       const stepArc = Math.max(0, Math.sin(walkCycle * 2.0));
       slabPitch[0] = outerPitch;
       slabPitch[3] = outerPitch * 0.96;
@@ -210,34 +310,90 @@
       slabLift[2] = 4.2 * stepArc;
       bodyLift = 2.6 * Math.abs(s);
       bodyPitchDeg += -4.5 * Math.abs(c);
-      bodyYawDeg = facing * 27.0;
-      bodyRollDeg = facing * (-3.2 + 1.8 * c);
+      bodyYawDeg = fdir * 27.0;
+      bodyRollDeg = fdir * (-3.2 + 1.8 * c);
     } else if (animState === State.WAVE) {
       const w = Math.sin(t * 10.5);
-      bodyYawDeg = facing * 10.0 + w * 4.0;
+      bodyYawDeg = fdir * 10.0 + w * 4.0;
       bodyPitchDeg = -4.0;
       slabRoll[0] = 0.16 + 0.06 * w;
       slabRoll[3] = -0.14 - 0.04 * w;
       slabPitch[0] = -0.14 * Math.abs(w);
     } else if (animState === State.MOONWALK) {
-      const s = Math.sin(walkCycle);
-      slabPitch[0] = -0.22 * s;
-      slabPitch[3] = -0.20 * s;
-      bodyLift = 1.8 * Math.abs(s);
-      bodyYawDeg = facing * 18.0;
+      const ph = at * 7.0;
+      const s = Math.sin(ph);
+      const c = Math.cos(ph);
+      slabPitch[0] = 0.30 * s;
+      slabPitch[1] = -0.22 * s;
+      slabPitch[2] = -0.22 * s;
+      slabPitch[3] = 0.28 * s;
+      slabLift[0] = 3.5 * Math.max(0, s);
+      slabLift[3] = 3.5 * Math.max(0, -s);
+      slabLift[1] = 2.0 * Math.max(0, c);
+      slabLift[2] = 2.0 * Math.max(0, -c);
+      bodyLift = 1.2 + 0.8 * Math.abs(Math.sin(ph * 2.0));
+      bodyRollDeg = 4.5 * s;
+      bodyYawDeg = fdir * 8.0;
+      bodyPitchDeg = -3.0;
     } else if (animState === State.LEVITATE) {
-      bodyLift = 10.0 + Math.sin(t * 3.2) * 3.0;
-      bodyPitchDeg = -2.0;
+      const up = smooth(prog / 0.22);
+      const down = smooth((prog - 0.78) / 0.22);
+      const h = up * (1.0 - down);
+      const spin = smooth((prog - 0.24) / 0.52);
+      const split = smooth((prog - 0.30) / 0.14) * (1.0 - smooth((prog - 0.62) / 0.14));
+      bodyLift = 24.0 * h + Math.sin(at * 5.0) * 1.6 * h;
+      bodyYawDeg = fdir * 20.0 + spin * 360.0 * fdir;
+      bodyPitchDeg = -6.5 + 4.0 * h;
+      bodyRollDeg = 0.0;
+      splitGap = split;
+      for (let i = 0; i < 4; i++) {
+        slabDx[i] = (i - 1.5) * 7.0 * split;
+        slabLift[i] = (i === 1 || i === 2 ? 5.0 : 2.0) * split;
+      }
+      underglow = h;
     } else if (animState === State.SCAN) {
-      bodyYawDeg = facing * 8.0 + Math.sin(t * 2.4) * 16.0;
+      const inn = smooth(prog / 0.18);
+      const out = smooth((prog - 0.84) / 0.16);
+      const k = inn * (1.0 - out);
+      const sweep = Math.sin(at * 2.6);
+      bodyRollDeg = 11.0 * k * fdir;
+      bodyPitchDeg = -6.5 - 5.0 * k;
+      bodyYawDeg = fdir * 14.0 + sweep * 16.0 * k;
+      slabRoll[0] = 0.34 * k;
+      slabRoll[3] = -0.34 * k;
+      slabLift[0] = 3.0 * k;
+      slabLift[3] = 3.0 * k;
     } else if (animState === State.PUSHUPS) {
-      const p = Math.abs(Math.sin(t * 5.0));
-      bodyLift = -6.0 * p;
-      landingSquash = 0.35 * p;
+      const inn = smooth(prog / 0.12);
+      const out = smooth((prog - 0.88) / 0.12);
+      const k = inn * (1.0 - out);
+      const bob = Math.sin(at * 6.5);
+      bodyPitchDeg = -6.5 - 62.0 * k;
+      bodyLift = -30.0 * k + 4.0 * bob * k;
+      slabPitch[0] = 0.5 * k;
+      slabPitch[3] = 0.5 * k;
+      slabPitch[1] = -0.15 * bob * k;
+      slabPitch[2] = -0.15 * bob * k;
     } else if (animState === State.DOMINO) {
-      bodyRollDeg = Math.sin(t * 4.0) * 18.0;
+      const inn = smooth(prog / 0.1);
+      const out = smooth((prog - 0.9) / 0.1);
+      const k = inn * (1.0 - out);
+      for (let i = 0; i < 4; i++) {
+        const w = Math.max(0, Math.sin(at * 5.0 - i * 0.75));
+        slabLift[i] = 13.0 * w * k;
+        slabRoll[i] = 0.10 * w * k * (i < 2 ? -1.0 : 1.0);
+      }
+      bodyYawDeg = fdir * 6.0;
     } else if (animState === State.HOP) {
-      bodyLift = Math.abs(Math.sin(t * 8.0)) * 14.0;
+      const hop = Math.abs(Math.sin(prog * Math.PI * 3.0));
+      const idx = Math.floor(prog * 3.0);
+      const amp = idx >= 2.0 ? 26.0 : 14.0;
+      bodyLift = amp * hop;
+      slabRoll[0] = -0.42 * hop;
+      slabRoll[3] = 0.42 * hop;
+      slabPitch[1] = 0.2 * hop;
+      slabPitch[2] = -0.2 * hop;
+      bodyYawDeg = fdir * 12.0;
     }
 
     const scaleY = 1.0 - 0.07 * landingSquash;
@@ -245,7 +401,7 @@
     bodyLift -= 4.0 * landingSquash;
 
     if (wheelBlend > 0.02) {
-      bodyYawDeg = bodyYawDeg * (1.0 - wheelBlend) + facing * 55.0 * wheelBlend;
+      bodyYawDeg = bodyYawDeg * (1.0 - wheelBlend) + fdir * 55.0 * wheelBlend;
       bodyPitchDeg = bodyPitchDeg * (1.0 - wheelBlend) + (-3.0) * wheelBlend;
       bodyRollDeg = bodyRollDeg * (1.0 - wheelBlend);
     }
@@ -257,8 +413,11 @@
     const cx = LOGICAL_W * 0.5;
     const focal = 470.0;
     const camZ = 375.0;
+    // The window is 184x210: the robot lives in the lower 184 px and the top
+    // 26 px are headroom for the caption and hops, exactly like Windows.
+    const yoff = LOGICAL_H - 184.0;
     const baseCy = 92.0;
-    const feetY = 160.0;
+    const feetY = 160.0 + yoff;
 
     const sw = 15.6, sh = 108.0, sd = 20.5, gap = 1.55;
     const slabX = [-1.5 * (sw + gap), -0.5 * (sw + gap), 0.5 * (sw + gap), 1.5 * (sw + gap)];
@@ -272,7 +431,7 @@
     const project = (p) => {
       const dz = camZ - p[2];
       const sc = focal / Math.max(40, dz);
-      return [cx + p[0] * sc, baseCy - p[1] * sc];
+      return [cx + p[0] * sc, baseCy + yoff - p[1] * sc];
     };
 
     const faces = [];
@@ -301,7 +460,8 @@
       for (let k = 0; k < 8; k++) {
         let p = [verts[k][0] * scaleX, verts[k][1] * scaleY, verts[k][2]];
         let ps = rotZ(rotX(p, slabPitch[sIdx]), slabRoll[sIdx]);
-        ps = [ps[0] + xBase, ps[1] + slabLift[sIdx], ps[2]];
+        ps = [ps[0] + xBase + slabDx[sIdx], ps[1] + slabLift[sIdx], ps[2]];
+        if (splitGap > 0.001) ps[2] += (sIdx % 2 === 0 ? 4.0 : -4.0) * splitGap;
         if (wheelBlend > 0.001) {
           const pitchW = wheelRad + (stagger[sIdx] * Math.PI) / 180;
           let pw = rotX(p, pitchW);
@@ -347,42 +507,48 @@
     ctx.setTransform(SS, 0, 0, SS, 0, 0);
     ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
     if (listeningOn) {
+      // Same two flat translucent cyan discs as the Windows companion.
       const pulse = 0.55 + 0.45 * Math.abs(Math.sin(t * 3.4));
-      const glow = ctx.createRadialGradient(LOGICAL_W * 0.5, 118, 8, LOGICAL_W * 0.5, 118, 78);
-      glow.addColorStop(0, "rgba(70,230,245," + (0.28 * pulse).toFixed(3) + ")");
-      glow.addColorStop(1, "rgba(40,210,230,0)");
-      ctx.fillStyle = glow;
+      ctx.fillStyle = "rgba(40,210,230," + ((38.0 * pulse) / 255).toFixed(3) + ")";
       ctx.beginPath();
-      ctx.arc(LOGICAL_W * 0.5, 118, 78, 0, Math.PI * 2);
+      ctx.arc(92, 108, 78, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(70,230,245," + ((28.0 * pulse) / 255).toFixed(3) + ")";
+      ctx.beginPath();
+      ctx.arc(92, 108, 62, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Multi-layer contact shadow flush on taskbar
+    // Contact shadow + optional cyan underside glow, matching the Windows renderer.
+    const airTotal = Math.min(160.0, Math.max(0, bodyLift) * 1.25);
+    const shrink = 1.0 / (1.0 + airTotal / 38.0);
     const sxCenter = minFootX < maxFootX ? (minFootX + maxFootX) * 0.5 : cx;
-    const sxRadius = minFootX < maxFootX ? Math.max(30, (maxFootX - minFootX) * 0.56 + 10) : 38;
+    const sxRadius = (minFootX < maxFootX ? Math.max(30, (maxFootX - minFootX) * 0.56 + 10) : 38) * shrink;
+    if (underglow > 0.02) {
+      const gr = sxRadius * 1.35 + 8.0;
+      const ug = ctx.createRadialGradient(0, 0, 0, 0, 0, gr);
+      ug.addColorStop(0, "rgba(70,225,245," + ((150.0 * underglow) / 255).toFixed(3) + ")");
+      ug.addColorStop(1, "rgba(70,225,245,0)");
+      ctx.save();
+      ctx.translate(sxCenter, feetY + 1.0);
+      ctx.scale(1, 0.20);
+      ctx.fillStyle = ug;
+      ctx.beginPath();
+      ctx.arc(0, 0, gr, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    const shadowA = Math.round(130.0 * (0.35 + 0.65 * shrink)) / 255;
     const shadowY = feetY + 1.5;
-
-    const outerGrad = ctx.createRadialGradient(sxCenter, shadowY, 2, sxCenter, shadowY, sxRadius * 1.18);
-    outerGrad.addColorStop(0, "rgba(6,10,16,0.36)");
-    outerGrad.addColorStop(1, "rgba(6,10,16,0)");
+    const shGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, Math.max(4, sxRadius));
+    shGrad.addColorStop(0, "rgba(6,10,16," + shadowA.toFixed(3) + ")");
+    shGrad.addColorStop(1, "rgba(6,10,16,0)");
     ctx.save();
     ctx.translate(sxCenter, shadowY);
-    ctx.scale(1, 0.16);
-    ctx.fillStyle = outerGrad;
+    ctx.scale(1, 0.14);
+    ctx.fillStyle = shGrad;
     ctx.beginPath();
-    ctx.arc(0, 0, sxRadius * 1.18, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-
-    const innerGrad = ctx.createRadialGradient(sxCenter, shadowY - 0.8, 1, sxCenter, shadowY - 0.8, sxRadius * 0.82);
-    innerGrad.addColorStop(0, "rgba(4,7,12,0.58)");
-    innerGrad.addColorStop(1, "rgba(4,7,12,0)");
-    ctx.save();
-    ctx.translate(sxCenter, shadowY - 0.8);
-    ctx.scale(1, 0.10);
-    ctx.fillStyle = innerGrad;
-    ctx.beginPath();
-    ctx.arc(0, 0, sxRadius * 0.82, 0, Math.PI * 2);
+    ctx.arc(0, 0, Math.max(4, sxRadius), 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
@@ -454,14 +620,13 @@
 
       if (fc.kind === 0) {
         if (fc.sIdx === 0) {
-          const tp = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.50, 0.16);
-          ctx.save();
-          ctx.fillStyle = "rgba(24,30,38,0.86)";
-          ctx.font = "700 6.2px 'Segoe UI', sans-serif";
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.fillText("BARYCENTER", tp[0], tp[1]);
-          ctx.restore();
+          // Engraved name plate line (Windows draws this instead of text; the
+          // old "BARYCENTER" text was wider than the slab and spilled off it).
+          const la = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.16, 0.15);
+          const lb = mapUV(fc.p0, fc.p1, fc.p2, fc.p3, 0.84, 0.15);
+          ctx.strokeStyle = "rgba(24,30,38,0.84)";
+          ctx.lineWidth = 1.6;
+          ctx.beginPath(); ctx.moveTo(la[0], la[1]); ctx.lineTo(lb[0], lb[1]); ctx.stroke();
           for (let row = 0; row < 3; row++) {
             for (let col = 0; col < 3; col++) {
               if ((row + col) % 2 === 0 || row === 0) {
@@ -543,13 +708,7 @@
         }
       }
     }
-    const shown = caption || (listeningOn ? "LISTENING" : "");
-    if (shown) {
-      ctx.fillStyle = listeningOn ? "rgba(120, 240, 250, 0.95)" : "rgba(180, 230, 240, 0.92)";
-      ctx.font = "700 9px 'Segoe UI', sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(shown, LOGICAL_W * 0.5, 16);
-    }
+    drawCaption(caption, t);
     ctx.restore();
   }
 
@@ -557,10 +716,16 @@
     const dt = Math.min(0.05, (now - lastFrame) / 1000);
     lastFrame = now;
     phase += dt;
+    if (animState !== prevAnimState) {
+      prevAnimState = animState;
+      animT = 0;
+      animDur = Math.max(0.3, stateTimer);
+    }
+    animT += dt;
     landingSquash = Math.max(0, landingSquash - dt * 3.5);
     if (captionTimer > 0) {
       captionTimer -= dt;
-      if (captionTimer <= 0 && (caption === "LISTENING ON" || caption === "LISTENING OFF")) caption = "";
+      if (captionTimer <= 0) caption = "";
     }
 
     if (animState === State.WHEEL) {
@@ -628,6 +793,7 @@
     if (!pointerDown || dragged) return;
     if (Math.hypot(e.screenX - pointerDown.x, e.screenY - pointerDown.y) > 4) {
       dragged = true;
+      held = true;
       invoke("start_pet_drag").catch(() => {});
     }
   });
@@ -654,6 +820,7 @@
 
   window.addEventListener("mouseup", () => {
     if (pointerDown && dragged) {
+      held = false;
       // Let the native drag settle, then adopt the monitor he was dropped on.
       setTimeout(() => refreshBounds(false), 150);
       setTimeout(() => refreshBounds(false), 600);
