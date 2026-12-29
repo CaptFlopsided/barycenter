@@ -1882,26 +1882,7 @@ mod win_pet {
                 s.begin(AnimState::VictoryHop, secs.max(1.0));
                 s.cooldown = s.cooldown.max(secs + 4.0);
             }
-            s.say(caption.to_string(), secs);
-            let g = s.geom();
-            let head_x = s.x + g.win_w as f64 * 0.5;
-            let head_y = s.y + 34.0 * (s.scale as f64);
-            Some((head_x, head_y))
-        }
-
-        /// Task-complete celebration: victory pose plus the boxed caption.
-        /// Returns the robot's head position in screen coordinates so the laser
-        /// overlay can fire from it.
-        pub fn celebrate(&self, caption: &str, secs: f64) -> Option<(f64, f64)> {
-            let mut s = self.shared.lock().unwrap();
-            if !s.visible {
-                return None;
-            }
-            if !s.dragging {
-                s.begin(AnimState::VictoryHop, secs.max(1.0));
-                s.cooldown = s.cooldown.max(secs + 4.0);
-            }
-            s.say(caption.to_string(), secs);
+            s.say(caption, secs);
             let g = s.geom();
             let head_x = s.x + g.win_w as f64 * 0.5;
             let head_y = s.y + 34.0 * (s.scale as f64);

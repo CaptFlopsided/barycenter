@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +34,7 @@ jobs:
         run: |
           node --check ui/app.js
           node --check ui/pet.js
+          node --check ui/laser-overlay.js
       - name: Run Rust tests
         working-directory: src-tauri
         run: cargo test

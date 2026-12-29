@@ -788,8 +788,61 @@ pub mod webview_overlay {
         Some((left, top, w, h))
     }
 
+    /// Linux native Wayland does not let an app place a topmost window across
+    /// the screen, and X11 without a compositing manager cannot show transparent
+    /// windows. Both fall back to the companion-only celebration.
+    #[cfg(target_os = "linux")]
+    fn linux_overlay_support(native_wayland: bool, composited: bool) -> bool {
+        !native_wayland && composited
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_overlay_supported(app: &AppHandle) -> bool {
+        use std::ffi::{c_char, c_int, c_void, CStr};
+        extern "C" {
+            fn gdk_display_get_default() -> *mut c_void;
+            fn gdk_screen_get_default() -> *mut c_void;
+            fn gdk_screen_is_composited(screen: *mut c_void) -> c_int;
+            fn g_type_name_from_instance(instance: *mut c_void) -> *const c_char;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let check = move || {
+            // GDK calls run on the GTK main thread.
+            let result = unsafe {
+                let display = gdk_display_get_default();
+                let screen = gdk_screen_get_default();
+                if display.is_null() || screen.is_null() {
+                    false
+                } else {
+                    let name = g_type_name_from_instance(display);
+                    let wayland = !name.is_null()
+                        && CStr::from_ptr(name).to_string_lossy().contains("Wayland");
+                    linux_overlay_support(wayland, gdk_screen_is_composited(screen) != 0)
+                }
+            };
+            let _ = tx.send(result);
+        };
+        if app.run_on_main_thread(check).is_err() {
+            return false;
+        }
+        rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn linux_full_screen_requires_x11_compositing() {
+        assert!(linux_overlay_support(false, true));
+        assert!(!linux_overlay_support(false, false));
+        assert!(!linux_overlay_support(true, true));
+        assert!(!linux_overlay_support(true, false));
+    }
+
     /// Returns false when a transparent overlay could not be created.
     pub fn start(app: &AppHandle, origin: Option<(f64, f64)>) -> bool {
+        #[cfg(target_os = "linux")]
+        if !linux_overlay_supported(app) {
+            return false;
+        }
         if OVERLAY_ACTIVE.swap(true, Ordering::SeqCst) {
             return true;
         }
@@ -824,7 +877,11 @@ pub mod webview_overlay {
                 return false;
             }
         };
-        let _ = win.set_ignore_cursor_events(true);
+        if win.set_ignore_cursor_events(true).is_err() {
+            let _ = win.close();
+            OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+            return false;
+        }
         let _ = win.set_position(tauri::PhysicalPosition::new(vx, vy));
         let _ = win.set_size(tauri::PhysicalSize::new(w, h));
         let _ = win.set_always_on_top(true);
@@ -833,7 +890,11 @@ pub mod webview_overlay {
             OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
             return false;
         }
-        let _ = win.set_ignore_cursor_events(true);
+        if win.set_ignore_cursor_events(true).is_err() {
+            let _ = win.close();
+            OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+            return false;
+        }
         let closer = win.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs_f64(SHOW_SECS + 0.6));
