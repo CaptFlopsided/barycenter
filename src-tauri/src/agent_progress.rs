@@ -7,7 +7,8 @@ pub const LEGACY_LIMIT: &str =
     "I reached the tool-step limit before finishing this request. Ask me to continue if you want me to keep going.";
 const MAX_FAILURES: usize = 2;
 const MAX_IDENTICAL_FAILURES: usize = 3;
-const MAX_IDENTICAL_RESULTS: usize = 3;
+// Success repeats are handled by observe_repeat (nudge, then pause).
+const MAX_IDENTICAL_RESULTS: usize = usize::MAX;
 
 fn short(s: &str, max: usize) -> String {
     let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -64,13 +65,33 @@ fn normalize_command(cmd: &str) -> String {
 pub fn result_failed(tc: &ToolCall, result: &Result<String, String>) -> bool {
     match result {
         Err(_) => true,
-        Ok(out) if tc.name == "run_shell" => {
-            let first = out.lines().next().unwrap_or("");
-            first.starts_with("exit_code=")
-                && (!first.starts_with("exit_code=Some(0) ") || first.contains("timed_out=true"))
-        }
+        Ok(out) if tc.name == "run_shell" => out.lines().any(|line| {
+            let t = line.trim();
+            t.starts_with("exit_code=")
+                && (!t.starts_with("exit_code=Some(0) ") || t.contains("timed_out=true"))
+        }),
         Ok(_) => false,
     }
+}
+
+fn normalized_error_signature(tc: &ToolCall, result: &Result<String, String>) -> String {
+    let raw = match result {
+        Err(e) => e.as_str(),
+        Ok(out) => {
+            if let Some((_, stderr)) = out.split_once("stderr:\n") {
+                let s = stderr.trim();
+                if !s.is_empty() { s } else { out.as_str() }
+            } else {
+                out.as_str()
+            }
+        }
+    };
+    let first_line = raw
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("error");
+    format!("{}: {}", tc.name, short(&redact(first_line), 90))
 }
 
 #[derive(Default)]
@@ -79,6 +100,10 @@ pub struct LoopGuard {
     failure_outputs: HashMap<(String, String), usize>,
     results: HashMap<String, (String, usize)>,
     denied: std::collections::HashSet<String>,
+    last_error_sig: Option<(String, usize)>,
+    repeat_hist: Vec<RepeatObs>,
+    nudged: std::collections::HashMap<String, usize>,
+    repeat_fired_in_block: bool,
 }
 
 impl LoopGuard {
@@ -108,6 +133,11 @@ impl LoopGuard {
     pub fn record(&mut self, tc: &ToolCall, result: &Result<String, String>) -> Option<String> {
         let key = call_key(tc);
         if result_failed(tc, result) {
+            let sig = normalized_error_signature(tc, result);
+            match &mut self.last_error_sig {
+                Some((prev, n)) if prev == &sig => *n += 1,
+                slot => *slot = Some((sig.clone(), 1)),
+            }
             let count = self.failures.entry(key.clone()).or_insert(0);
             *count += 1;
             let consecutive = *count;
@@ -117,13 +147,15 @@ impl LoopGuard {
             let total = self.failure_outputs.entry((key, output)).or_insert(0);
             *total += 1;
             if consecutive >= MAX_FAILURES || *total >= MAX_IDENTICAL_FAILURES {
-                return Some("I stopped because the same tool call failed repeatedly.".to_string());
+                let times = consecutive.max(*total);
+                return Some(format!("same {} error {} times", short(&sig, 72), times));
             }
             return None;
         }
         // A successful call, such as an edit, allows another attempt at earlier failures.
         // Per-error totals remain for the whole turn to catch cycles that make no progress.
         self.failures.clear();
+        self.last_error_sig = None;
         let out = result.as_ref().map(|s| s.as_str()).unwrap_or("");
         let entry = self.results.entry(key).or_insert_with(|| (out.to_string(), 0));
         if entry.0 == out {
@@ -131,11 +163,7 @@ impl LoopGuard {
         } else {
             *entry = (out.to_string(), 1);
         }
-        if entry.1 >= MAX_IDENTICAL_RESULTS {
-            return Some(
-                "I stopped because the same tool call kept returning the same result.".to_string(),
-            );
-        }
+        let _ = MAX_IDENTICAL_RESULTS;
         None
     }
 
@@ -144,6 +172,266 @@ impl LoopGuard {
             .get(&call_key(tc))
             .is_some_and(|(_, count)| *count >= 2)
     }
+
+    /// Returns (count, signature) when the most recent consecutive calls all failed the same way.
+    pub fn repeated_failure_streak(&self) -> Option<(usize, &str)> {
+        self.last_error_sig
+            .as_ref()
+            .filter(|(_, n)| *n >= 3)
+            .map(|(sig, n)| (*n, sig.as_str()))
+    }
+
+    pub fn repeat_fired_in_block(&self) -> bool {
+        self.repeat_fired_in_block
+    }
+
+
+    /// Detect successful (or any) calls that keep repeating with no new result.
+    pub fn observe_repeat(&mut self, tc: &ToolCall, result: &Result<String, String>) -> RepeatAction {
+        let (call_fp, probe, label) = call_fingerprint(tc);
+        let out_fp = output_fingerprint(result);
+        self.repeat_hist.push(RepeatObs {
+            call_fp: call_fp.clone(),
+            out_fp,
+        });
+        if self.repeat_hist.len() > 32 {
+            let drop = self.repeat_hist.len() - 32;
+            self.repeat_hist.drain(0..drop);
+        }
+
+        let window = self.repeat_hist.iter().rev().take(8);
+        let in_window = window.filter(|o| o.call_fp == call_fp).count();
+        let mut consecutive_same_out = 0usize;
+        for obs in self.repeat_hist.iter().rev() {
+            if obs.call_fp == call_fp && obs.out_fp == out_fp {
+                consecutive_same_out += 1;
+            } else {
+                break;
+            }
+        }
+        let window_need = if probe { 2 } else { 4 };
+        let consec_need = if probe { 2 } else { 3 };
+        let tripped = in_window >= window_need || consecutive_same_out >= consec_need;
+        if !tripped {
+            return RepeatAction::None;
+        }
+
+        let seen = in_window.max(consecutive_same_out);
+        match self.nudged.get_mut(&call_fp) {
+            None => {
+                self.nudged.insert(call_fp, 0);
+                self.repeat_fired_in_block = true;
+                RepeatAction::Nudge(format!(
+                    "You've run this {} times with the same result; change approach or finish and report.",
+                    seen
+                ))
+            }
+            Some(after) => {
+                *after += 1;
+                self.repeat_fired_in_block = true;
+                if *after >= 2 {
+                    let total = seen.max(*after + 1);
+                    RepeatAction::Pause(format!(
+                        "Paused: repeated the same {} {} times with no new result",
+                        label, total
+                    ))
+                } else {
+                    RepeatAction::None
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepeatAction {
+    None,
+    Nudge(String),
+    Pause(String),
+}
+
+#[derive(Debug, Clone)]
+struct RepeatObs {
+    call_fp: String,
+    out_fp: u64,
+}
+
+fn normalize_repeat_text(s: &str) -> String {
+    static TS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let ts = TS.get_or_init(|| {
+        regex::Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+            .expect("timestamp regex")
+    });
+    let stripped = ts.replace_all(s, " ");
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in stripped.chars() {
+        if ch.is_ascii_digit() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn hash_prefix(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let prefix: String = s.chars().take(480).collect();
+    prefix.hash(&mut h);
+    h.finish()
+}
+
+fn is_probe_call(tc: &ToolCall) -> bool {
+    let blob = format!("{} {}", tc.name, tc.args).to_ascii_lowercase();
+    blob.contains("xwininfo")
+        || blob.contains("screenshot")
+        || blob.contains("scrot")
+        || blob.contains("import -window")
+        || blob.contains("sleep ")
+        || blob.contains("sleep\t")
+        || (blob.contains("ps ") && (blob.contains("grep") || blob.contains("aux") || blob.contains("firefox")))
+        || blob.contains("xdotool")
+}
+
+fn call_fingerprint(tc: &ToolCall) -> (String, bool, String) {
+    let args = normalize_repeat_text(&tc.args.to_string());
+    let probe = is_probe_call(tc);
+    let label = if tc.name == "run_shell" {
+        let cmd = tc.args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        let short_cmd = short(cmd, 48);
+        if short_cmd.to_ascii_lowercase().contains("xwininfo") {
+            "xwininfo command".to_string()
+        } else if probe {
+            format!("probe {}", short(&short_cmd, 36))
+        } else {
+            format!("{} {}", tc.name, short(&short_cmd, 36))
+        }
+    } else {
+        tc.name.clone()
+    };
+    (format!("{}|{}", tc.name, args), probe, label)
+}
+
+fn output_fingerprint(result: &Result<String, String>) -> u64 {
+    let raw = match result {
+        Ok(s) | Err(s) => s.as_str(),
+    };
+    hash_prefix(&normalize_repeat_text(raw))
+}
+
+
+pub const MAX_AUTO_CONTINUES: usize = 5;
+pub const MAX_AUTO_CONTINUE_WALL_SECS: u64 = 2 * 60 * 60;
+pub const AUTO_CONTINUE_PREF_KEY: &str = "auto_continue_long_tasks";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoContinueDecision {
+    Continue,
+    Pause(String),
+}
+
+/// Read the "Auto-continue long tasks" toggle from ui_prefs.json (default ON).
+pub fn load_auto_continue_pref(data_dir: &std::path::Path) -> bool {
+    std::fs::read(data_dir.join("ui_prefs.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get(AUTO_CONTINUE_PREF_KEY).and_then(|b| b.as_bool()))
+        .unwrap_or(true)
+}
+
+/// Pure decision logic for auto-continuing when a tool-step block limit is reached.
+pub fn decide_auto_continue(
+    enabled: bool,
+    auto_continues_used: usize,
+    elapsed_secs: u64,
+    loop_breaker_reason: Option<&str>,
+    failure_streak: Option<(usize, &str)>,
+) -> AutoContinueDecision {
+    if let Some(reason) = loop_breaker_reason {
+        let cleaned = reason.trim().trim_start_matches("Paused:").trim();
+        return AutoContinueDecision::Pause(format!("Paused: {}", short(cleaned, 120)));
+    }
+    if let Some((count, label)) = failure_streak {
+        if count >= 3 {
+            return AutoContinueDecision::Pause(format!(
+                "Paused: same {} error {} times",
+                short(label, 80),
+                count
+            ));
+        }
+    }
+    if !enabled {
+        return AutoContinueDecision::Pause(
+            "Paused: reached the tool-step limit (auto-continue is off).".to_string(),
+        );
+    }
+    if auto_continues_used >= MAX_AUTO_CONTINUES {
+        return AutoContinueDecision::Pause(format!(
+            "Paused: reached hard cap of {} auto-continues.",
+            MAX_AUTO_CONTINUES
+        ));
+    }
+    if elapsed_secs >= MAX_AUTO_CONTINUE_WALL_SECS {
+        return AutoContinueDecision::Pause(
+            "Paused: reached the 2-hour wall-time limit.".to_string(),
+        );
+    }
+    AutoContinueDecision::Continue
+}
+
+pub fn decide_auto_continue_with_repeat(
+    enabled: bool,
+    auto_continues_used: usize,
+    elapsed_secs: u64,
+    loop_breaker_reason: Option<&str>,
+    failure_streak: Option<(usize, &str)>,
+    repeat_fired_in_block: bool,
+) -> AutoContinueDecision {
+    let decision = decide_auto_continue(
+        enabled,
+        auto_continues_used,
+        elapsed_secs,
+        loop_breaker_reason,
+        failure_streak,
+    );
+    if repeat_fired_in_block && decision == AutoContinueDecision::Continue {
+        return AutoContinueDecision::Pause(
+            "Paused: repeated the same action with no new result".to_string(),
+        );
+    }
+    decision
+}
+
+/// Compact older intermediate messages from the current turn before starting an auto-continue block.
+pub fn compact_for_auto_continue(
+    messages: &mut Vec<serde_json::Value>,
+    turn_messages_start: usize,
+    progress: &Progress,
+    block_num: usize,
+) {
+    let keep_recent = 4usize;
+    if messages.len() <= turn_messages_start + keep_recent + 1 {
+        return;
+    }
+    let cut_end = messages.len().saturating_sub(keep_recent);
+    let checkpoint = serde_json::json!({
+        "role": "user",
+        "content": format!(
+            "[Auto-continue checkpoint #{}]\n{}\n\nContinue from the next unfinished step without repeating already-completed actions.",
+            block_num,
+            progress.journal()
+        )
+    });
+    messages.splice(turn_messages_start..cut_end, std::iter::once(checkpoint));
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -254,6 +542,7 @@ pub fn limit_reached_with(rounds: usize, calls: usize, max_tool_rounds: u32) -> 
     rounds >= max_rounds || calls >= max_calls
 }
 
+#[allow(dead_code)]
 pub fn limit_reached(rounds: usize, calls: usize) -> bool {
     limit_reached_with(rounds, calls, MAX_AGENT_STEPS as u32)
 }
@@ -744,22 +1033,22 @@ mod tests {
         assert_eq!(MAX_AGENT_STEPS, 100);
         const { assert!(MAX_AGENT_STEPS < crate::durable_runs::MAX_STEPS_PER_RUN) };
         assert!(!limit_reached(6, 6));
-        assert!(!limit_reached(99, 149));
+        assert!(!limit_reached(99, 799));
         assert!(limit_reached(100, 100));
-        assert!(limit_reached(3, 150));
+        assert!(limit_reached(3, 800));
     }
 
     #[test]
     fn configurable_tool_step_limits_and_unlimited_mode() {
-        // Default 100 rounds / 150 calls
-        assert!(!limit_reached_with(99, 149, 100));
+        // Default 100 rounds / 800 calls (rounds * 8)
+        assert!(!limit_reached_with(99, 799, 100));
         assert!(limit_reached_with(100, 50, 100));
-        assert!(limit_reached_with(10, 150, 100));
+        assert!(limit_reached_with(10, 800, 100));
 
-        // Custom 50 rounds / 100 calls
-        assert!(!limit_reached_with(49, 99, 50));
+        // Custom 50 rounds / 400 calls
+        assert!(!limit_reached_with(49, 399, 50));
         assert!(limit_reached_with(50, 10, 50));
-        assert!(limit_reached_with(10, 100, 50));
+        assert!(limit_reached_with(10, 400, 50));
 
         // Unlimited (0) allows >100 rounds and >1000 calls, relying on LoopGuard
         assert!(!limit_reached_with(150, 300, 0));
@@ -803,6 +1092,119 @@ mod tests {
         }
     }
 
+    fn shell(cmd: &str) -> ToolCall {
+        ToolCall {
+            name: "run_shell".to_string(),
+            args: serde_json::json!({"command": cmd}),
+        }
+    }
+
+    #[test]
+    fn success_loop_nudges_then_pauses() {
+        let mut g = LoopGuard::default();
+        let tc = shell("ssh services bash -c \"DISPLAY=:1 xwininfo -root -tree 2>&1 | grep Firefox\"");
+        let ok = Ok("exit_code=Some(0) timed_out=false\nstdout:\n0x1200010 Firefox\nstderr:\n".to_string());
+        // Probe threshold: nudge on the 2nd identical success.
+        assert_eq!(g.observe_repeat(&tc, &ok), RepeatAction::None);
+        match g.observe_repeat(&tc, &ok) {
+            RepeatAction::Nudge(msg) => assert!(msg.contains("same result"), "{msg}"),
+            other => panic!("expected nudge, got {:?}", other),
+        }
+        assert!(g.repeat_fired_in_block());
+        assert_eq!(g.observe_repeat(&tc, &ok), RepeatAction::None);
+        match g.observe_repeat(&tc, &ok) {
+            RepeatAction::Pause(msg) => {
+                assert!(msg.starts_with("Paused: repeated the same xwininfo command"), "{msg}");
+                assert!(msg.contains("no new result"), "{msg}");
+            }
+            other => panic!("expected pause, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn non_probe_success_loop_nudges_at_three_then_pauses_after_two_more() {
+        let mut g = LoopGuard::default();
+        let tc = shell("cat /tmp/status.txt");
+        let ok = Ok("exit_code=Some(0) timed_out=false\nstdout:\nready\nstderr:\n".to_string());
+        assert_eq!(g.observe_repeat(&tc, &ok), RepeatAction::None);
+        assert_eq!(g.observe_repeat(&tc, &ok), RepeatAction::None);
+        match g.observe_repeat(&tc, &ok) {
+            RepeatAction::Nudge(_) => {}
+            other => panic!("expected nudge, got {:?}", other),
+        }
+        assert_eq!(g.observe_repeat(&tc, &ok), RepeatAction::None);
+        match g.observe_repeat(&tc, &ok) {
+            RepeatAction::Pause(msg) => assert!(msg.starts_with("Paused: repeated")),
+            other => panic!("expected pause, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn auto_continue_blocked_after_repeat_detector_fires() {
+        assert_eq!(
+            decide_auto_continue_with_repeat(true, 0, 30, None, None, false),
+            AutoContinueDecision::Continue
+        );
+        match decide_auto_continue_with_repeat(true, 0, 30, None, None, true) {
+            AutoContinueDecision::Pause(msg) => assert!(msg.contains("no new result"), "{msg}"),
+            other => panic!("expected pause, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn auto_continue_decision_logic_covers_continue_and_pause_cases() {
+        assert_eq!(
+            decide_auto_continue(true, 0, 120, None, None),
+            AutoContinueDecision::Continue
+        );
+        assert_eq!(
+            decide_auto_continue(true, MAX_AUTO_CONTINUES - 1, 3600, None, None),
+            AutoContinueDecision::Continue
+        );
+        // Disabled in Settings
+        match decide_auto_continue(false, 0, 60, None, None) {
+            AutoContinueDecision::Pause(msg) => assert!(msg.contains("auto-continue is off")),
+            other => panic!("expected Pause, got {:?}", other),
+        }
+        // Loop breaker tripped
+        match decide_auto_continue(true, 0, 60, Some("same login error 4 times"), None) {
+            AutoContinueDecision::Pause(msg) => assert!(msg.starts_with("Paused:")),
+            other => panic!("expected Pause, got {:?}", other),
+        }
+        // Repeated identical failure streak
+        match decide_auto_continue(true, 1, 120, None, Some((4, "login"))) {
+            AutoContinueDecision::Pause(msg) => assert!(msg.contains("4 times")),
+            other => panic!("expected Pause, got {:?}", other),
+        }
+        // Hard cap on auto-continues
+        match decide_auto_continue(true, MAX_AUTO_CONTINUES, 300, None, None) {
+            AutoContinueDecision::Pause(msg) => assert!(msg.contains("hard cap")),
+            other => panic!("expected Pause, got {:?}", other),
+        }
+        // 2-hour wall-time cap
+        match decide_auto_continue(true, 1, MAX_AUTO_CONTINUE_WALL_SECS, None, None) {
+            AutoContinueDecision::Pause(msg) => assert!(msg.contains("2-hour")),
+            other => panic!("expected Pause, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn compact_for_auto_continue_preserves_prefix_and_recent_messages() {
+        let mut msgs = vec![
+            serde_json::json!({"role":"system","content":"sys"}),
+            serde_json::json!({"role":"user","content":"do long task"}),
+        ];
+        for i in 0..10 {
+            msgs.push(serde_json::json!({"role":"assistant","content":format!("step {}", i)}));
+            msgs.push(serde_json::json!({"role":"user","content":format!("[Tool result: read_file]\nchunk {}", i)}));
+        }
+        let mut prog = Progress { original_goal: "do long task".into(), ..Default::default() };
+        prog.record(&call("echo hi"), "done", "ok");
+        compact_for_auto_continue(&mut msgs, 2, &prog, 1);
+        assert_eq!(msgs.len(), 2 + 1 + 4);
+        assert!(msgs[2]["content"].as_str().unwrap().contains("[Auto-continue checkpoint #1]"));
+    }
+
     #[test]
     fn edit_and_retest_with_changing_errors_does_not_trip_breaker() {
         let mut g = LoopGuard::default();
@@ -837,10 +1239,8 @@ mod tests {
         assert!(g.record(&edit(0), &Ok("wrote manifest".into())).is_none());
         assert!(g.record(&test, &validation_error("file missing")).is_none());
         assert!(g.blocked(&test).is_none());
-        assert_eq!(
-            g.record(&test, &validation_error("file missing")).as_deref(),
-            Some("I stopped because the same tool call failed repeatedly.")
-        );
+        let stop = g.record(&test, &validation_error("file missing")).unwrap();
+        assert!(stop.contains("file missing") && stop.contains("2 times"), "got: {}", stop);
         assert!(g.blocked(&test).is_some());
     }
 
@@ -853,10 +1253,8 @@ mod tests {
             assert!(g.record(&edit(i), &Ok("wrote manifest".into())).is_none());
             assert!(g.blocked(&test).is_none());
         }
-        assert_eq!(
-            g.record(&test, &validation_error("file missing")).as_deref(),
-            Some("I stopped because the same tool call failed repeatedly.")
-        );
+        let stop = g.record(&test, &validation_error("file missing")).unwrap();
+        assert!(stop.contains("file missing") && stop.contains("3 times"), "got: {}", stop);
         assert!(g.blocked(&test).is_some());
         assert!(g.record(&edit(2), &Ok("wrote manifest".into())).is_none());
         assert!(g.blocked(&test).is_some());
@@ -882,7 +1280,14 @@ mod tests {
         assert!(g.record(&a, &ok).is_none());
         assert!(g.record(&a, &ok).is_none());
         assert!(g.repeated(&a));
-        assert!(g.record(&a, &ok).is_some());
+        // Identical successes are no longer an immediate stop; observe_repeat nudges, then pauses.
+        assert!(g.record(&a, &ok).is_none());
+        assert_eq!(g.observe_repeat(&a, &ok), RepeatAction::None);
+        assert_eq!(g.observe_repeat(&a, &ok), RepeatAction::None);
+        match g.observe_repeat(&a, &ok) {
+            RepeatAction::Nudge(_) => {}
+            other => panic!("expected nudge, got {:?}", other),
+        }
 
         let mut g = LoopGuard::default();
         for i in 0..5 {

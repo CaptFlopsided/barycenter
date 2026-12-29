@@ -4,6 +4,7 @@ mod aec;
 mod agent;
 mod autostart;
 mod agent_progress;
+mod attachments;
 mod coding_tools;
 mod connect_apps;
 mod conversation;
@@ -19,6 +20,7 @@ mod llm;
 mod memory;
 mod os_voice;
 mod pet;
+mod laser_show;
 mod setup_detect;
 mod subagents;
 mod privacy;
@@ -74,6 +76,10 @@ pub struct ChatReply {
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub cancelled: bool,
+    /// Internal: the turn stopped early with saved progress (paused, step limit,
+    /// or failure) rather than finishing the task. Not sent to the UI.
+    #[serde(skip)]
+    pub saved_progress: bool,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -269,7 +275,7 @@ pub async fn process_chat_prompt_with_timing(
     stt_ms: u64,
 ) -> Result<ChatReply, String> {
     let state = app.state::<AppState>();
-    run_chat_stream(app, &state, prompt, "handsfree", true, Some(stt_ms)).await
+    run_chat_stream(app, &state, prompt, "handsfree", true, Some(stt_ms), Vec::new()).await
 }
 
 #[tauri::command]
@@ -849,6 +855,7 @@ async fn send_chat(state: State<'_, AppState>, prompt: String) -> Result<ChatRep
         used_search,
         messages,
         cancelled: false,
+        saved_progress: false,
     })
 }
 
@@ -865,8 +872,18 @@ async fn send_chat_stream(
     prompt: String,
     speak: Option<bool>,
     stt_ms: Option<u64>,
+    attachments: Option<Vec<attachments::PendingAttachmentInput>>,
 ) -> Result<ChatReply, String> {
-    run_chat_stream(&app, &state, prompt, "ui", speak.unwrap_or(false), stt_ms).await
+    run_chat_stream(
+        &app,
+        &state,
+        prompt,
+        "ui",
+        speak.unwrap_or(false),
+        stt_ms,
+        attachments.unwrap_or_default(),
+    )
+    .await
 }
 
 async fn run_chat_stream(
@@ -876,11 +893,15 @@ async fn run_chat_stream(
     source: &str,
     speak: bool,
     stt_ms: Option<u64>,
+    pending_attachments: Vec<attachments::PendingAttachmentInput>,
 ) -> Result<ChatReply, String> {
     enforce_hidden_lock(state);
-    let trimmed = prompt.trim().to_string();
-    if trimmed.is_empty() {
+    let mut trimmed = prompt.trim().to_string();
+    if trimmed.is_empty() && pending_attachments.is_empty() {
         return Err("Empty message".to_string());
+    }
+    if trimmed.is_empty() && !pending_attachments.is_empty() {
+        trimmed = "Please review the attached file(s).".to_string();
     }
     if CHAT_BUSY.swap(true, Ordering::SeqCst) {
         return Err("Barycenter is still answering the previous message.".to_string());
@@ -888,14 +909,33 @@ async fn run_chat_stream(
     let _busy = ChatBusyGuard;
     CHAT_CANCEL.store(false, Ordering::SeqCst);
 
-    let result = send_chat_stream_inner(app, state, trimmed, source, speak, stt_ms).await;
+    let result = send_chat_stream_inner(
+        app,
+        state,
+        trimmed,
+        source,
+        speak,
+        stt_ms,
+        pending_attachments,
+    )
+    .await;
     match &result {
-        Ok(reply) => log_ui_diag(&format!(
-            "CHAT_DONE source={} cancelled={} chars={}",
-            source,
-            reply.cancelled,
-            reply.text.chars().count()
-        )),
+        Ok(reply) => {
+            log_ui_diag(&format!(
+                "CHAT_DONE source={} cancelled={} chars={}",
+                source,
+                reply.cancelled,
+                reply.text.chars().count()
+            ));
+            // Task-complete laser show (only when minimized; never shows chat content).
+            let completion = laser_show::classify_turn(
+                true,
+                reply.cancelled,
+                reply.saved_progress,
+                reply.text.trim().is_empty(),
+            );
+            laser_show::on_completion(app, completion, source);
+        }
         Err(e) => {
             // Provider errors can contain response details; record only the event type.
             log_ui_diag(&format!("CHAT_ERROR source={}", source));
@@ -912,13 +952,49 @@ async fn send_chat_stream_inner(
     source: &str,
     speak: bool,
     stt_ms: Option<u64>,
+    pending_attachments: Vec<attachments::PendingAttachmentInput>,
 ) -> Result<ChatReply, String> {
     let turn_start = std::time::Instant::now();
     let mut used_search = false;
+    let dir = data_dir();
+    let (session_id, session_privacy) = {
+        let sess = state.sessions.lock().unwrap();
+        (sess.active_session_meta().0, sess.privacy())
+    };
+    if source != "resume" {
+        let superseded = durable_runs::supersede_waiting_runs(&dir, Some(&session_id));
+        if !superseded.is_empty() {
+            log_ui_diag(&format!("DURABLE_RUNS_SUPERSEDED count={}", superseded.len()));
+        }
+    }
+    let stored_attachments: Vec<attachments::AttachmentRef> = if !pending_attachments.is_empty() {
+        let (processed, total_bytes) = attachments::process_and_store_attachments(
+            &dir,
+            &session_id,
+            session_privacy,
+            &pending_attachments,
+            Some(&state.llm),
+        )
+        .await?;
+        log_ui_diag(&format!(
+            "ATTACHMENTS_PROCESSED count={} total_bytes={}",
+            processed.len(),
+            total_bytes
+        ));
+        processed.into_iter().map(|p| p.meta).collect()
+    } else {
+        Vec::new()
+    };
     {
-        let entry_id = state.sessions.lock().unwrap().append_message("user", &trimmed).ok().map(|e| e.id);
+        let entry_id = state
+            .sessions
+            .lock()
+            .unwrap()
+            .append_message_with_attachments("user", &trimmed, stored_attachments.clone())
+            .ok()
+            .map(|e| e.id);
         let mut guard = state.conversation.lock().unwrap();
-        guard.push_with_id("user", trimmed.clone(), entry_id);
+        guard.push_with_attachments(entry_id, "user", trimmed.clone(), stored_attachments);
     }
 
     if let Some(ha_summary) = tools::maybe_handle_ha_context(&data_dir(), &trimmed).await {
@@ -959,7 +1035,14 @@ async fn send_chat_stream_inner(
     let (mut api_messages, discretion) = {
         let guard = state.conversation.lock().unwrap();
         (
-            guard.build_api_messages_with_budget(speak, &extra_blocks, Some(ctx_window)),
+            guard.build_api_messages_with_attachments(
+                speak,
+                &extra_blocks,
+                Some(ctx_window),
+                &dir,
+                &session_id,
+                session_privacy,
+            ),
             guard.settings.discretion,
         )
     };
@@ -997,7 +1080,7 @@ async fn send_chat_stream_inner(
     };
 
     let mut llm_ttft_ms: Option<u64> = None;
-    let outcome = agent::run_agent_stream(
+    let outcome = agent::run_agent_stream_with_session(
         app,
         &state.llm,
         &state.memory,
@@ -1005,6 +1088,7 @@ async fn send_chat_stream_inner(
         &dir,
         api_messages,
         &CHAT_CANCEL,
+        Some((session_id.clone(), session_privacy)),
         |delta| {
             if llm_ttft_ms.is_none() && !delta.is_empty() {
                 llm_ttft_ms = Some(turn_start.elapsed().as_millis() as u64);
@@ -1091,6 +1175,7 @@ async fn send_chat_stream_inner(
         used_search,
         messages,
         cancelled: outcome.cancelled,
+        saved_progress: outcome.saved_progress.is_some(),
     };
     let _ = app.emit("chat-stream-done", &reply);
 
@@ -1298,6 +1383,23 @@ fn set_pet_allow_all_monitors(app: AppHandle, state: State<AppState>, enabled: b
     )?;
     pet::apply_allow_all_monitors(&app, &state.pet, enabled);
     Ok(enabled)
+}
+
+#[tauri::command]
+fn get_laser_show_mode() -> String {
+    laser_show::load_mode(&data_dir()).as_str().to_string()
+}
+
+#[tauri::command]
+fn set_laser_show_mode(mode: String) -> Result<String, String> {
+    let m = laser_show::LaserMode::parse(&mode).ok_or_else(|| "Unknown laser show mode".to_string())?;
+    laser_show::save_mode(&data_dir(), m)?;
+    Ok(m.as_str().to_string())
+}
+
+#[tauri::command]
+fn test_laser_show(app: AppHandle) -> String {
+    laser_show::test_show(&app).to_string()
 }
 
 #[tauri::command]
@@ -1582,6 +1684,7 @@ fn hidden_unlock(state: State<AppState>, pin: String) -> Result<PrivacyStatus, S
 
 #[tauri::command]
 fn hidden_lock(state: State<AppState>) -> Result<sessions::SessionStateView, String> {
+    attachments::clear_offrecord_attachments();
     state.sessions.lock().unwrap().lock_hidden()?;
     Ok(sync_after_session_change(&state))
 }
@@ -1615,6 +1718,7 @@ fn hidden_unhide_current(state: State<AppState>) -> Result<sessions::SessionStat
 #[tauri::command]
 fn offrecord_start(state: State<AppState>) -> Result<sessions::SessionStateView, String> {
     ensure_session_change_allowed()?;
+    attachments::clear_offrecord_attachments();
     state.sessions.lock().unwrap().start_offrecord()?;
     Ok(sync_after_session_change(&state))
 }
@@ -1622,6 +1726,7 @@ fn offrecord_start(state: State<AppState>) -> Result<sessions::SessionStateView,
 #[tauri::command]
 fn private_leave(state: State<AppState>) -> Result<sessions::SessionStateView, String> {
     ensure_session_change_allowed()?;
+    attachments::clear_offrecord_attachments();
     state.sessions.lock().unwrap().leave_private()?;
     Ok(sync_after_session_change(&state))
 }
@@ -1685,13 +1790,23 @@ async fn durable_runs_resume(
         Some("Resuming run".to_string()),
         None,
     );
-    let res = run_chat_stream(&app, &state, prompt, "resume", false, None).await;
+    let res = run_chat_stream(&app, &state, prompt, "resume", false, None, Vec::new()).await;
     match &res {
-        Ok(reply) if !reply.cancelled => {
+        Ok(reply) if !reply.cancelled && !reply.saved_progress => {
             let _ = durable_runs::update_status(
                 &dir,
                 &run_id,
                 durable_runs::RunStatus::Completed,
+                None,
+                None,
+            );
+        }
+        Ok(reply) if !reply.cancelled => {
+            // Paused again with saved progress: keep the Resume card.
+            let _ = durable_runs::update_status(
+                &dir,
+                &run_id,
+                durable_runs::RunStatus::Waiting,
                 None,
                 None,
             );
@@ -1842,6 +1957,7 @@ fn main() {
             handsfree::start_handsfree_service(app.handle().clone());
             scheduler::start_scheduler(app.handle().clone());
             harness_bridge::start_bridge_on_boot(app.handle().clone());
+            laser_show::init(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1976,6 +2092,9 @@ fn main() {
             get_pet_allow_all_monitors,
             set_pet_allow_all_monitors,
             get_pet_scale,
+            get_laser_show_mode,
+            set_laser_show_mode,
+            test_laser_show,
             set_pet_scale,
             get_audio_mode,
             set_audio_mode,

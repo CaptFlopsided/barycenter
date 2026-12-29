@@ -19,6 +19,7 @@ pub enum RunStatus {
     Completed,
     Failed,
     Dismissed,
+    Superseded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,6 +44,10 @@ pub struct DurableRun {
     pub context_summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -152,7 +157,17 @@ pub fn list_recoverable_runs(data_dir: &Path) -> Vec<DurableRun> {
         .collect()
 }
 
+#[allow(dead_code)]
 pub fn start_run(data_dir: &Path, goal: &str, provider: Option<String>) -> Result<DurableRun, String> {
+    start_run_for_session(data_dir, goal, provider, None)
+}
+
+pub fn start_run_for_session(
+    data_dir: &Path,
+    goal: &str,
+    provider: Option<String>,
+    session_id: Option<String>,
+) -> Result<DurableRun, String> {
     let now = now_iso();
     let mut run = DurableRun {
         run_id: format!("run_{}", &Uuid::new_v4().simple().to_string()[..10]),
@@ -162,6 +177,8 @@ pub fn start_run(data_dir: &Path, goal: &str, provider: Option<String>) -> Resul
         next_step: Some("Executing initial step".to_string()),
         context_summary: String::new(),
         provider,
+        session_id,
+        pause_reason: None,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -178,7 +195,7 @@ pub fn record_step(
     next_step: Option<String>,
 ) -> Result<DurableRun, String> {
     let mut run = get_run(data_dir, run_id)?;
-    let idx = run.steps.len() + 1;
+    let idx = run.steps.iter().map(|s| s.index).max().unwrap_or(0) + 1;
     run.steps.push(RunStep {
         index: idx,
         tool: truncate_chars(tool, 64),
@@ -198,9 +215,42 @@ pub fn record_step(
         .rev()
         .map(|s| format!("{}. [{} {}] {}", s.index, s.tool, s.status, s.summary))
         .collect();
-    run.context_summary = truncate_chars(&tail.join("\n"), MAX_CONTEXT_SUMMARY_CHARS);
+    run.context_summary = truncate_chars(&dedupe_consecutive_lines(&tail).join("\n"), MAX_CONTEXT_SUMMARY_CHARS);
     write_run(data_dir, &mut run)?;
     Ok(run)
+}
+
+fn summary_line_key(line: &str) -> String {
+    let trimmed = line.trim();
+    if let Some((head, rest)) = trimmed.split_once(". ") {
+        if !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()) {
+            return rest.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn dedupe_consecutive_lines(lines: &[String]) -> Vec<String> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for line in lines {
+        let key = summary_line_key(line);
+        if let Some((prev, count)) = out.last_mut() {
+            if summary_line_key(prev) == key {
+                *count += 1;
+                continue;
+            }
+        }
+        out.push((line.clone(), 1));
+    }
+    out.into_iter()
+        .map(|(line, count)| {
+            if count > 1 {
+                format!("{} (x{})", line, count)
+            } else {
+                line
+            }
+        })
+        .collect()
 }
 
 pub fn update_status(
@@ -214,14 +264,60 @@ pub fn update_status(
     run.status = status;
     if next_step.is_some() {
         run.next_step = next_step;
-    } else if matches!(status, RunStatus::Completed | RunStatus::Dismissed) {
+    } else if matches!(
+        status,
+        RunStatus::Completed | RunStatus::Dismissed | RunStatus::Superseded
+    ) {
         run.next_step = None;
+    }
+    if matches!(
+        status,
+        RunStatus::Running | RunStatus::Completed | RunStatus::Dismissed | RunStatus::Superseded
+    ) {
+        run.pause_reason = None;
     }
     if let Some(note) = context_note {
         run.context_summary = truncate_chars(&note, MAX_CONTEXT_SUMMARY_CHARS);
     }
     write_run(data_dir, &mut run)?;
     Ok(run)
+}
+
+pub fn set_pause_reason(
+    data_dir: &Path,
+    run_id: &str,
+    reason: &str,
+) -> Result<DurableRun, String> {
+    let mut run = get_run(data_dir, run_id)?;
+    run.pause_reason = Some(truncate_chars(reason.trim(), 240));
+    write_run(data_dir, &mut run)?;
+    Ok(run)
+}
+
+/// Mark older waiting runs in the same session (or legacy runs without a session_id)
+/// as Superseded when the user sends a fresh message in that session.
+pub fn supersede_waiting_runs(data_dir: &Path, session_id: Option<&str>) -> Vec<String> {
+    let mut superseded = Vec::new();
+    for mut run in list_runs(data_dir) {
+        if run.status != RunStatus::Waiting {
+            continue;
+        }
+        let matches_session = match (session_id, run.session_id.as_deref()) {
+            (Some(sid), Some(rsid)) => sid == rsid,
+            (Some(_), None) => true,
+            (None, None) => true,
+            (None, Some(_)) => false,
+        };
+        if matches_session {
+            run.status = RunStatus::Superseded;
+            run.next_step = None;
+            run.pause_reason = None;
+            if write_run(data_dir, &mut run).is_ok() {
+                superseded.push(run.run_id);
+            }
+        }
+    }
+    superseded
 }
 
 /// On app startup, any run still marked `Running` was interrupted by a crash/restart.
@@ -359,6 +455,63 @@ mod tests {
             update_status(&dir, &r.run_id, RunStatus::Completed, None, None).unwrap();
         }
         assert!(list_runs(&dir).len() <= MAX_RUNS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_index_keeps_incrementing_after_storage_trim() {
+        let dir = temp_dir("index-trim");
+        let run = start_run(&dir, "long loop", None).unwrap();
+        let big = "x".repeat(380);
+        let mut last = 0usize;
+        for _ in 0..140 {
+            let updated = record_step(&dir, &run.run_id, "run_shell", &big, "done", None).unwrap();
+            let idx = updated.steps.last().unwrap().index;
+            assert!(idx > last, "index went backwards or stuck: {} then {}", last, idx);
+            last = idx;
+        }
+        assert_eq!(last, 140);
+        let stored = get_run(&dir, &run.run_id).unwrap();
+        assert!(stored.steps.len() < 140, "expected storage trim, kept {}", stored.steps.len());
+        assert_eq!(stored.steps.last().unwrap().index, 140);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_summary_dedupes_consecutive_identical_steps() {
+        let dir = temp_dir("summary-dedupe");
+        let run = start_run(&dir, "dedupe", None).unwrap();
+        for _ in 0..5 {
+            record_step(&dir, &run.run_id, "run_shell", "same xwininfo", "done", None).unwrap();
+        }
+        let stored = get_run(&dir, &run.run_id).unwrap();
+        let hits = stored.context_summary.matches("same xwininfo").count();
+        assert_eq!(hits, 1, "summary was {}", stored.context_summary);
+        assert!(stored.context_summary.contains("(x5)"), "summary was {}", stored.context_summary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supersede_waiting_runs_clears_stale_cards_for_session() {
+        let dir = temp_dir("supersede");
+        let r1 = start_run_for_session(&dir, "old task", None, Some("sess_a".into())).unwrap();
+        let r2 = start_run_for_session(&dir, "other session task", None, Some("sess_b".into())).unwrap();
+        let r3 = start_run(&dir, "legacy task", None).unwrap();
+        update_status(&dir, &r1.run_id, RunStatus::Waiting, Some("Paused".into()), None).unwrap();
+        update_status(&dir, &r2.run_id, RunStatus::Waiting, Some("Paused".into()), None).unwrap();
+        update_status(&dir, &r3.run_id, RunStatus::Waiting, Some("Paused".into()), None).unwrap();
+
+        let sup = supersede_waiting_runs(&dir, Some("sess_a"));
+        assert!(sup.contains(&r1.run_id));
+        assert!(sup.contains(&r3.run_id));
+        assert!(!sup.contains(&r2.run_id));
+        assert_eq!(get_run(&dir, &r1.run_id).unwrap().status, RunStatus::Superseded);
+        assert_eq!(get_run(&dir, &r3.run_id).unwrap().status, RunStatus::Superseded);
+        assert_eq!(get_run(&dir, &r2.run_id).unwrap().status, RunStatus::Waiting);
+
+        let rec = list_recoverable_runs(&dir);
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].run_id, r2.run_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

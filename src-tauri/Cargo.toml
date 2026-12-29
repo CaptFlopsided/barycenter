@@ -1,6 +1,6 @@
 [package]
 name = "barycenter"
-version = "0.4.1"
+version = "0.5.0"
 description = "Barycenter — Native Rust + Tauri v2 desktop assistant with a 3D companion"
 authors = ["Barycenter contributors"]
 edition = "2021"
@@ -24,9 +24,11 @@ chrono = { version = "0.4", features = ["serde"] }
 url = "2"
 sha2 = "0.10"
 rand = "0.8"
-
-[target.'cfg(windows)'.dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+calamine = "0.41"
+lopdf = "0.34"
 tiny-skia = "0.11"
+
 
 [target.'cfg(not(windows))'.dependencies]
 cpal = "0.15"

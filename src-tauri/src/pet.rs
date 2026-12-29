@@ -198,6 +198,34 @@ pub fn restore_from_pet(app: &AppHandle, state: &PetState) -> Result<(), String>
     }
 }
 
+/// Task-complete celebration on the companion. Returns the companion's head
+/// position (physical screen px) when it is showing, so the laser overlay can
+/// fire from it.
+#[allow(unused_variables)]
+pub fn celebrate_completion(app: &AppHandle, state: &PetState, caption: &str, secs: f64) -> Option<(f64, f64)> {
+    #[cfg(windows)]
+    {
+        if let Some(ref h) = *state.native.lock().unwrap_or_else(|e| e.into_inner()) {
+            return h.celebrate(caption, secs);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        if !state.visible.load(Ordering::SeqCst) {
+            return None;
+        }
+        let win = app.get_webview_window("pet")?;
+        let _ = win.emit("pet-celebrate", serde_json::json!({ "caption": caption, "secs": secs }));
+        let pos = win.outer_position().ok()?;
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let geom = scaled_pet_geometry(state.scale());
+        let head_x = pos.x as f64 + geom.win_w as f64 * scale * 0.5;
+        let head_y = pos.y as f64 + 34.0 * (state.scale() as f64) * scale;
+        Some((head_x, head_y))
+    }
+}
+
 pub fn get_pet_bounds(app: &AppHandle, state: &PetState) -> PetBounds {
     let mut bounds = PetBounds {
         min_x: 12,
@@ -1842,6 +1870,44 @@ mod win_pet {
             s.set_allow_all_monitors(allow);
         }
 
+        /// Task-complete celebration: victory pose plus the boxed caption.
+        /// Returns the robot's head position in screen coordinates so the laser
+        /// overlay can fire from it.
+        pub fn celebrate(&self, caption: &str, secs: f64) -> Option<(f64, f64)> {
+            let mut s = self.shared.lock().unwrap();
+            if !s.visible {
+                return None;
+            }
+            if !s.dragging {
+                s.begin(AnimState::VictoryHop, secs.max(1.0));
+                s.cooldown = s.cooldown.max(secs + 4.0);
+            }
+            s.say(caption.to_string(), secs);
+            let g = s.geom();
+            let head_x = s.x + g.win_w as f64 * 0.5;
+            let head_y = s.y + 34.0 * (s.scale as f64);
+            Some((head_x, head_y))
+        }
+
+        /// Task-complete celebration: victory pose plus the boxed caption.
+        /// Returns the robot's head position in screen coordinates so the laser
+        /// overlay can fire from it.
+        pub fn celebrate(&self, caption: &str, secs: f64) -> Option<(f64, f64)> {
+            let mut s = self.shared.lock().unwrap();
+            if !s.visible {
+                return None;
+            }
+            if !s.dragging {
+                s.begin(AnimState::VictoryHop, secs.max(1.0));
+                s.cooldown = s.cooldown.max(secs + 4.0);
+            }
+            s.say(caption.to_string(), secs);
+            let g = s.geom();
+            let head_x = s.x + g.win_w as f64 * 0.5;
+            let head_y = s.y + 34.0 * (s.scale as f64);
+            Some((head_x, head_y))
+        }
+
         pub fn set_scale(&self, scale: f32, announce: bool) {
             {
                 let mut s = self.shared.lock().unwrap();
@@ -2470,6 +2536,7 @@ mod win_pet {
                     AppendMenuW(size_menu, MF_STRING | checked, id, wide(label).as_ptr());
                 }
                 AppendMenuW(menu, MF_POPUP, size_menu as usize, wide("Size").as_ptr());
+                AppendMenuW(menu, MF_STRING, 15, wide("Test laser show").as_ptr());
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                 AppendMenuW(menu, MF_STRING, 4, wide(&format!("Quit {}", name)).as_ptr());
                 SetForegroundWindow(hwnd);
@@ -2502,6 +2569,10 @@ mod win_pet {
                             s.say(if saved.speaker_mode { "SPEAKER MODE ON" } else { "SPEAKER MODE OFF" }, 1.8);
                         }
                         paint_layered(hwnd, ctx);
+                    }
+                    15 => {
+                        let app = ctx.app.clone();
+                        crate::laser_show::test_show(&app);
                     }
                     11..=14 => {
                         let new_scale = match cmd {

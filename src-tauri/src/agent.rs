@@ -12,7 +12,13 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+#[allow(dead_code)]
 pub const MAX_AGENT_STEPS: usize = 100;
+pub const MAX_CALLS_PER_STEP: usize = 8;
+pub const MAX_BATCH_STEPS: usize = 20;
+const BATCH_STEP_PREVIEW_CHARS: usize = 450;
+const MAX_STORED_BATCH_OUTPUTS: usize = 48;
+const MAX_STORED_BATCH_OUTPUT_CHARS: usize = 32_000;
 
 /// Compute the effective per-turn tool round cap (None means Unlimited).
 pub fn effective_max_rounds(configured_rounds: u32) -> Option<usize> {
@@ -24,14 +30,12 @@ pub fn effective_max_rounds(configured_rounds: u32) -> Option<usize> {
 }
 
 /// Compute the effective per-turn individual tool-call cap (None means Unlimited).
-/// Default (100 rounds) allows 150 calls; other non-zero presets scale proportionally (rounds * 2).
+/// Scales proportionally with multi-call steps: rounds * MAX_CALLS_PER_STEP (rounds * 8).
 pub fn effective_max_calls(configured_rounds: u32) -> Option<usize> {
     if configured_rounds == 0 {
         None
-    } else if configured_rounds == MAX_AGENT_STEPS as u32 {
-        Some(150)
     } else {
-        Some((configured_rounds as usize).saturating_mul(2))
+        Some((configured_rounds as usize).saturating_mul(MAX_CALLS_PER_STEP))
     }
 }
 const TOOL_OPEN: &str = "<tool_call>";
@@ -129,6 +133,127 @@ pub fn is_mutating_tool(name: &str) -> bool {
     )
 }
 
+/// Read-only tools that are safe to run concurrently in the same step.
+pub fn is_parallel_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "memory_recall"
+            | "project_list"
+            | "project_get"
+            | "session_search"
+            | "web_search"
+            | "load_skill"
+            | "read_file"
+            | "read_attachment"
+            | "list_dir"
+            | "search_files"
+            | "ha_status"
+            | "ha_list_entities"
+            | "fleet_status"
+            | "list_installed_apps"
+            | "list_windows"
+            | "list_extensions"
+            | "list_durable_runs"
+            | "get_batch_output"
+    )
+}
+
+fn batch_output_store() -> &'static Mutex<std::collections::VecDeque<(String, String)>> {
+    static STORE: std::sync::OnceLock<Mutex<std::collections::VecDeque<(String, String)>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+pub fn store_batch_output(full: String) -> String {
+    let id = format!("bo_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let capped = cap_output(full, MAX_STORED_BATCH_OUTPUT_CHARS);
+    let mut guard = batch_output_store().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_STORED_BATCH_OUTPUTS {
+        guard.pop_front();
+    }
+    guard.push_back((id.clone(), capped));
+    id
+}
+
+pub fn lookup_batch_output(id: &str) -> Option<String> {
+    let guard = batch_output_store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().rev().find(|(k, _)| k == id).map(|(_, v)| v.clone())
+}
+
+/// Parse single or multi-command arguments for run_shell.
+/// Supports either {"command": "..."} or {"commands": ["cmd1", {"command":"cmd2","timeout_sec":60}]}.
+pub fn parse_run_shell_commands(args: &serde_json::Value) -> Result<Vec<(String, Option<String>, u64)>, String> {
+    let default_cwd = args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let default_timeout = coding_tools::shell_timeout_from_args(args);
+    if let Some(arr) = args.get("commands").and_then(|v| v.as_array()) {
+        if arr.is_empty() {
+            return Err("run_shell 'commands' array must not be empty".to_string());
+        }
+        if arr.len() > MAX_BATCH_STEPS {
+            return Err(format!("run_shell 'commands' supports at most {} commands per call", MAX_BATCH_STEPS));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(s) = item.as_str() {
+                if s.trim().is_empty() {
+                    return Err(format!("run_shell commands[{}] is empty", idx));
+                }
+                out.push((s.to_string(), default_cwd.clone(), default_timeout));
+            } else if let Some(obj) = item.as_object() {
+                let cmd = obj.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if cmd.is_empty() {
+                    return Err(format!("run_shell commands[{}] missing 'command'", idx));
+                }
+                let cwd = obj.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(|| default_cwd.clone());
+                let timeout = if obj.contains_key("timeout_sec") || obj.contains_key("timeout_secs") || obj.contains_key("timeout") {
+                    coding_tools::shell_timeout_from_args(item)
+                } else {
+                    default_timeout
+                };
+                out.push((cmd.to_string(), cwd, timeout));
+            } else {
+                return Err(format!("run_shell commands[{}] must be a string or object", idx));
+            }
+        }
+        return Ok(out);
+    }
+    let cmd = args.get("command").and_then(|v| v.as_str()).ok_or_else(|| "Missing 'command' or 'commands'".to_string())?;
+    Ok(vec![(cmd.to_string(), default_cwd, default_timeout)])
+}
+
+/// Drive a Vec of futures concurrently on the current task, preserving output order.
+pub(crate) async fn join_all_futures<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
+    type Slot<Fut> = (Option<std::pin::Pin<Box<Fut>>>, Option<<Fut as std::future::Future>::Output>);
+    let mut slots: Vec<Slot<F>> =
+        futs.into_iter().map(|f| (Some(Box::pin(f)), None)).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (fut_slot, out_slot) in slots.iter_mut() {
+            if let Some(fut) = fut_slot.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(val) => {
+                        *out_slot = Some(val);
+                        *fut_slot = None;
+                    }
+                    std::task::Poll::Pending => {
+                        all_done = false;
+                    }
+                }
+            }
+        }
+        if all_done {
+            let results = slots
+                .iter_mut()
+                .map(|(_, out)| out.take().expect("completed future output"))
+                .collect();
+            std::task::Poll::Ready(results)
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
 pub fn tool_system_prompt() -> String {
     let name = crate::identity::current_assistant_name();
     format!(
@@ -136,6 +261,11 @@ pub fn tool_system_prompt() -> String {
 You have native tools you can call when needed. For ordinary conversation that does not require live data, files, memory changes, or actions, answer directly in plain text without any tags.
 When you DO need a tool, output ONLY one or more tool calls using this exact format:
 <tool_call>{{"name":"tool_name","args":{{...}}}}</tool_call>
+You can and should emit multiple independent <tool_call> blocks in a single reply (up to 8 per step). Independent read-only calls run concurrently in parallel, while mutating/action calls run sequentially in order. Example:
+<tool_call>{{"name":"read_file","args":{{"path":"C:\\proj\\a.rs"}}}}</tool_call>
+<tool_call>{{"name":"read_file","args":{{"path":"C:\\proj\\b.rs"}}}}</tool_call>
+<tool_call>{{"name":"memory_recall","args":{{"query":"deploy host"}}}}</tool_call>
+For multi-step sequences that belong together, use the `batch` tool (up to 20 sequential tool calls as one step) or `run_shell` with `commands: [...]`.
 Available read-only tools (run automatically):
 - web_search: {{"query": "..."}}
 - memory_remember: {{"category": "preference|fact|project|system", "content": "..."}}
@@ -147,6 +277,7 @@ Available read-only tools (run automatically):
 - session_search: {{"query": "...", "limit": 6}} — search across ALL past chat sessions, project plans, and long-term memories
 - load_skill: {{"name": "skill-name"}}
 - read_file: {{"path": "...", "offset": 1, "limit": 120}}
+- read_attachment: {{"id": "att_...", "offset": 1, "limit": 200, "page": 1}} — read full text, a line range, or a specific PDF page of a file attached in this chat (you may also pass "name" instead of "id")
 - list_dir: {{"path": "...", "max_depth": 2}}
 - search_files: {{"dir": "...", "pattern": "..."}}
 - ha_status: {{}}
@@ -165,15 +296,17 @@ Available read-only tools (run automatically):
 - checkpoint_run: {{"run_id": "run_...", "next_step": "...", "context_summary": "...", "status": "waiting"}}
 - dismiss_durable_run: {{"run_id": "run_..."}}
 - focus_window: {{"title": "Discord"}}
+- batch: {{"steps": [{{"name": "read_file", "args": {{"path": "..."}}}}, {{"name": "run_shell", "args": {{"command": "..."}}}}], "stop_on_error": true}} — run up to 20 tool calls sequentially as a single step; mutating steps still require approval unless auto-approved, and each step output is trimmed with a `get_batch_output` id for full text
+- get_batch_output: {{"id": "bo_..."}} — read the full untruncated output of a trimmed `batch` step
 Desktop control: use launch_app to open installed apps and games (e.g. "open WoW", "launch Discord"), open_uri to open web links or jump straight into a Discord text/voice channel, and list_windows/focus_window to see and bring forward open windows.
 When the user shares a favorite Discord channel link or app, save it with memory_remember and memory_recall it later; you may chain several desktop calls in one turn (e.g. "open WoW and put me in my raid channel" = launch_app WoW + launch_app Discord + open_uri the saved channel link).
 Available action tools (pause and ask the user for Approve/Deny confirmation):
-- run_shell: {{"command": "...", "cwd": "optional dir"}}
+- run_shell: {{"command": "...", "cwd": "optional dir", "timeout_sec": 120}} OR {{"commands": ["cmd1", "cmd2"], "cwd": "optional dir", "timeout_sec": 120, "stop_on_error": true}} (each command has its own timeout, default 120s, max 900s; items in commands can also be {{"command": "...", "cwd": "...", "timeout_sec": 60}}; on timeout the whole process tree is killed and partial output is returned)
 - write_file: {{"path": "...", "content": "..."}}
 - ssh_write_file: {{"host": "user@host", "remote_path": "/remote/path", "local_path": "C:\\path\\file"}} (or "content": "...") — use this instead of scp or PowerShell/base64 pipes to upload or write files over SSH. Provide exactly one of local_path or content. remote_path is the full remote file path (absolute or starting with ~/); parent directories are created automatically. Maximum size is 2 MB.
 - ha_call_service: {{"domain": "...", "service": "...", "entity_id": "..."}}
 When a request needs a tool, emit the tool call immediately in this same response. Never end your turn by only saying that you will look, check, save, or do something. If no tool is needed, give the complete answer directly. Earlier replies in the conversation may have promised actions without performing them; do not imitate that behavior.
-read_file, list_dir, and search_files only access the computer running this app. To inspect files on a remote computer, use run_shell with the SSH destination the user provided, for example: ssh user@host "cat /path/to/file". On Windows, run_shell executes through cmd.exe. run_shell calls use the user's saved auto-approval rules or ask for Approve/Deny confirmation, so request them directly rather than asking for permission in chat. Combine related read-only checks into one command when useful, and do not repeat commands whose results you already have. Use read-only commands when the user only asks to inspect something. If the user denies an action, do not request the same action again.
+read_file, list_dir, and search_files only access the computer running this app. To inspect files on a remote computer, use run_shell with the SSH destination the user provided, for example: ssh user@host "cat /path/to/file". On Windows, run_shell executes through cmd.exe. run_shell calls use the user's saved auto-approval rules or ask for Approve/Deny confirmation, so request them directly rather than asking for permission in chat. Combine related read-only checks into one command when useful, and do not repeat commands whose results you already have. Use read-only commands when the user only asks to inspect something. If the user denies an action, do not request the same action again. Every run_shell call has a hard timeout (default 120 seconds). To start a long-running or background program, launch it detached so it does not hold the shell open: locally use start /b on Windows, and on Linux/macOS or over ssh use nohup <cmd> >/tmp/x.log 2>&1 & (over ssh prefer ssh -n host 'nohup <cmd> >/dev/null 2>&1 &'). Never end a remote ssh command with a bare & unless its output is redirected.
 Project memory & cross-session recall: check the Active Projects & Plans block in your prompt, and call project_list, project_get, or session_search before ever saying you do not remember a project, plan, or earlier conversation. When the user shares a project handoff, overall goal, or multi-step plan — or when milestones finish — update it with project_save so it persists across new chats.
 Do not narrate individual tool calls, command-by-command retries, or internal troubleshooting. Once the work is done, write only the clean final answer.
 After tool results arrive, synthesize a concise, helpful final answer without repeating raw JSON."#
@@ -325,7 +458,7 @@ fn xml_tool_call_inner(raw: &str, outer_closed: bool) -> Option<ToolCall> {
         let trimmed = value.trim();
         let mut parsed = serde_json::Value::String(value.to_string());
         match key {
-            "offset" | "limit" | "max_depth" | "timeout_secs" => {
+            "offset" | "limit" | "max_depth" | "timeout_secs" | "timeout_sec" => {
                 if let Ok(n) = trimmed.parse::<u64>() {
                     parsed = serde_json::Value::from(n);
                 }
@@ -980,6 +1113,10 @@ fn summarize_tool_call(tc: &ToolCall) -> (String, String) {
             let n = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
             (format!("Load skill: {}", n), format!("Skill: {}", n))
         }
+        "read_attachment" => {
+            let q = args.get("name").or_else(|| args.get("id")).and_then(|v| v.as_str()).unwrap_or("attachment");
+            (format!("Read attachment: {}", q), format!("Attachment: {}", q))
+        }
         "read_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             (format!("Read file: {}", p), format!("Path: {}", p))
@@ -1034,13 +1171,43 @@ fn summarize_tool_call(tc: &ToolCall) -> (String, String) {
             let t = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
             (format!("Focus window: {}", t), format!("Title: {}", t))
         }
+        "batch" => {
+            let n = args.get("steps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            (format!("Batch ({} step(s))", n), format!("Sequential batch of {} tool call(s)", n))
+        }
+        "get_batch_output" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            (format!("Read batch output: {}", id), format!("Batch output ID: {}", id))
+        }
         "run_shell" => {
-            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("(default)");
-            (
-                format!("Run shell: {}", cmd.chars().take(60).collect::<String>()),
-                format!("Command: {}\nWorking dir: {}", cmd, cwd),
-            )
+            if let Ok(cmds) = parse_run_shell_commands(args) {
+                if cmds.len() > 1 {
+                    let first = cmds[0].0.chars().take(48).collect::<String>();
+                    let list = cmds
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (c, cwd, t))| format!("{}. {} (cwd={}, timeout={}s)", i + 1, c, cwd.as_deref().unwrap_or("(default)"), t))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (
+                        format!("Run shell ({} commands): {}", cmds.len(), first),
+                        format!("Commands:\n{}", list),
+                    )
+                } else {
+                    let (cmd, cwd, _) = &cmds[0];
+                    (
+                        format!("Run shell: {}", cmd.chars().take(60).collect::<String>()),
+                        format!("Command: {}\nWorking dir: {}", cmd, cwd.as_deref().unwrap_or("(default)")),
+                    )
+                }
+            } else {
+                let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("(default)");
+                (
+                    format!("Run shell: {}", cmd.chars().take(60).collect::<String>()),
+                    format!("Command: {}\nWorking dir: {}", cmd, cwd),
+                )
+            }
         }
         "ssh_write_file" => {
             let host = args.get("host").and_then(|v| v.as_str()).unwrap_or("(missing)");
@@ -1091,6 +1258,24 @@ fn cap_output(text: String, max_chars: usize) -> String {
     }
 }
 
+/// Stall watchdog budget for one tool call: the tool's own hard timeout plus a margin.
+fn tool_stall_budget(tc: &ToolCall) -> std::time::Duration {
+    let secs = match tc.name.as_str() {
+        "run_shell" => {
+            if let Ok(cmds) = parse_run_shell_commands(&tc.args) {
+                let sum: u64 = cmds.iter().map(|(_, _, t)| *t).sum();
+                sum.min(3600) + 45
+            } else {
+                crate::coding_tools::shell_timeout_from_args(&tc.args) + 45
+            }
+        }
+        "ssh_write_file" => 60 + 45,
+        "delegate_to_subagent" => 3600,
+        _ => 300,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
 async fn execute_tool_inner(
     tc: &ToolCall,
     memory: &MemoryStore,
@@ -1098,6 +1283,7 @@ async fn execute_tool_inner(
     llm: Option<&LlmRouter>,
     allow_desktop: bool,
     allow_delegate: bool,
+    session_ctx: Option<(&str, crate::sessions::ChatPrivacy)>,
 ) -> Result<String, String> {
     let args = &tc.args;
     if crate::privacy::is_private_active()
@@ -1284,6 +1470,27 @@ async fn execute_tool_inner(
                 3500,
             ))
         }
+        "read_attachment" => {
+            let (sid, privacy) = session_ctx.ok_or_else(|| {
+                "read_attachment is only available inside an active chat session.".to_string()
+            })?;
+            let query = args
+                .get("id")
+                .or_else(|| args.get("name"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing 'id' or 'name'".to_string())?
+                .to_string();
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let page = args.get("page").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let dir = data_dir.to_path_buf();
+            let sid = sid.to_string();
+            tokio::task::spawn_blocking(move || {
+                crate::attachments::read_attachment_tool(&dir, &sid, privacy, &query, offset, limit, page)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
         "read_file" => {
             let path = args
                 .get("path")
@@ -1448,25 +1655,54 @@ async fn execute_tool_inner(
                 .join("\n");
             Ok(cap_output(lines, 2400))
         }
+        "get_batch_output" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or_else(|| "Missing 'id'".to_string())?;
+            let full = lookup_batch_output(id).ok_or_else(|| format!("Batch output '{}' not found or expired.", id))?;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(12_000).min(32_000) as usize;
+            let slice: String = full.chars().skip(offset).take(limit).collect();
+            Ok(slice)
+        }
         "run_shell" => {
-            let command = args
-                .get("command")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "Missing 'command'".to_string())?
-                .to_string();
-            let cwd = args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let out = tokio::task::spawn_blocking(move || {
-                coding_tools::code_run_command(&command, cwd.as_deref(), Some(30))
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            Ok(cap_output(
-                format!(
-                    "exit_code={:?} timed_out={}\nstdout:\n{}\nstderr:\n{}",
-                    out.exit_code, out.timed_out, out.stdout, out.stderr
-                ),
-                3600,
-            ))
+            let cmds = parse_run_shell_commands(args)?;
+            let stop_on_error = args.get("stop_on_error").and_then(|v| v.as_bool()).unwrap_or(true);
+            if cmds.len() == 1 {
+                let (command, cwd, timeout_secs) = cmds.into_iter().next().unwrap();
+                let out = tokio::task::spawn_blocking(move || {
+                    coding_tools::code_run_command(&command, cwd.as_deref(), Some(timeout_secs))
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                return Ok(cap_output(
+                    format!(
+                        "exit_code={:?} timed_out={}\nstdout:\n{}\nstderr:\n{}",
+                        out.exit_code, out.timed_out, out.stdout, out.stderr
+                    ),
+                    3600,
+                ));
+            }
+            let total = cmds.len();
+            let mut sections = Vec::with_capacity(total);
+            for (i, (command, cwd, timeout_secs)) in cmds.into_iter().enumerate() {
+                let cmd_label = command.clone();
+                let out = tokio::task::spawn_blocking(move || {
+                    coding_tools::code_run_command(&command, cwd.as_deref(), Some(timeout_secs))
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                let failed = out.timed_out || out.exit_code != Some(0);
+                sections.push(format!(
+                    "=== Command {}/{}: {} ===\nexit_code={:?} timed_out={}\nstdout:\n{}\nstderr:\n{}",
+                    i + 1, total, cmd_label, out.exit_code, out.timed_out, out.stdout, out.stderr
+                ));
+                if failed && stop_on_error {
+                    if i + 1 < total {
+                        sections.push(format!("[Stopped after command {}/{} failed (stop_on_error=true)]", i + 1, total));
+                    }
+                    break;
+                }
+            }
+            Ok(cap_output(sections.join("\n\n"), 6400))
         }
         "ssh_write_file" => coding_tools::ssh_write::run(args.clone()).await,
         "write_file" => {
@@ -1638,7 +1874,7 @@ pub struct AgentTurnOutcome {
     pub saved_progress: Option<crate::agent_progress::SavedProgress>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub async fn run_agent_stream<F>(
     app: &AppHandle,
     llm: &LlmRouter,
@@ -1653,7 +1889,27 @@ where
     F: FnMut(&str),
 {
     run_agent_stream_inner(
-        app, llm, memory, approvals, data_dir, messages, cancel, &mut on_visible_delta,
+        app, llm, memory, approvals, data_dir, messages, cancel, None, &mut on_visible_delta,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_stream_with_session<F>(
+    app: &AppHandle,
+    llm: &LlmRouter,
+    memory: &MemoryStore,
+    approvals: &ApprovalManager,
+    data_dir: &Path,
+    messages: Vec<serde_json::Value>,
+    cancel: &AtomicBool,
+    session_ctx: Option<(String, crate::sessions::ChatPrivacy)>,
+    mut on_visible_delta: F,
+) -> Result<AgentTurnOutcome, String>
+where
+    F: FnMut(&str),
+{
+    run_agent_stream_inner(
+        app, llm, memory, approvals, data_dir, messages, cancel, session_ctx, &mut on_visible_delta,
     ).await
 }
 
@@ -1676,6 +1932,7 @@ async fn run_agent_stream_inner<A: AgentEvents, F>(
     data_dir: &Path,
     mut messages: Vec<serde_json::Value>,
     cancel: &AtomicBool,
+    session_ctx: Option<(String, crate::sessions::ChatPrivacy)>,
     mut on_visible_delta: F,
 ) -> Result<AgentTurnOutcome, String>
 where
@@ -1705,11 +1962,77 @@ where
     let configured_rounds = llm.load_config().max_tool_rounds;
     let max_rounds = effective_max_rounds(configured_rounds);
     let max_calls = effective_max_calls(configured_rounds);
+    let auto_continue_enabled = crate::agent_progress::load_auto_continue_pref(data_dir);
+    let turn_started = std::time::Instant::now();
+    let mut auto_continues_used = 0usize;
+    let mut block_rounds = 0usize;
+    let mut block_calls = 0usize;
     let mut recovery = crate::agent_progress::RecoveryState::default();
     let mut denied = false;
     let mut step = 0usize;
     let mut had_intermediate = false;
-    while max_rounds.is_none_or(|limit| step <= limit) {
+    let session_id_owned = session_ctx.as_ref().map(|(s, _)| s.clone());
+    loop {
+        if max_rounds.is_some_and(|limit| block_rounds > limit) {
+            match crate::agent_progress::decide_auto_continue_with_repeat(
+                auto_continue_enabled,
+                auto_continues_used,
+                turn_started.elapsed().as_secs(),
+                None,
+                guard.repeated_failure_streak(),
+                    guard.repeat_fired_in_block(),
+            ) {
+                crate::agent_progress::AutoContinueDecision::Continue => {
+                    auto_continues_used += 1;
+                    block_rounds = 0;
+                    block_calls = 0;
+                    if let Some(ref rid) = active_run_id {
+                        let _ = crate::durable_runs::update_status(
+                            data_dir,
+                            rid,
+                            crate::durable_runs::RunStatus::Running,
+                            Some(format!(
+                                "Auto-continuing block {}/{}",
+                                auto_continues_used + 1,
+                                crate::agent_progress::MAX_AUTO_CONTINUES + 1
+                            )),
+                            Some(progress.journal()),
+                        );
+                    }
+                    crate::agent_progress::compact_for_auto_continue(
+                        &mut messages,
+                        turn_messages_start,
+                        &progress,
+                        auto_continues_used,
+                    );
+                    crate::log_ui_diag(&format!(
+                        "AGENT_AUTO_CONTINUE block={} total_steps={} elapsed_s={}",
+                        auto_continues_used,
+                        steps,
+                        turn_started.elapsed().as_secs()
+                    ));
+                    let _ = app.emit_agent(
+                        "agent-tool-step",
+                        AgentToolStepEvent {
+                            id: Uuid::new_v4().to_string(),
+                            tool: "auto_continue".to_string(),
+                            status: "done".to_string(),
+                            summary: format!(
+                                "Auto-continuing long task (block {}/{})",
+                                auto_continues_used + 1,
+                                crate::agent_progress::MAX_AUTO_CONTINUES + 1
+                            ),
+                        },
+                    );
+                }
+                crate::agent_progress::AutoContinueDecision::Pause(reason) => {
+                    return finish_with_progress(
+                        app, llm, data_dir, active_run_id.as_deref(), &messages, cancel,
+                        &progress, &reason, used_search, steps, &mut on_visible_delta,
+                    ).await;
+                }
+            }
+        }
         crate::agent_progress::compact_old_results(&mut messages, turn_messages_start);
         // Hot-reload enabled tool extensions into the system prompt before every step
         if let Some(ref base_sys) = base_system_prompt {
@@ -1848,8 +2171,62 @@ where
                 let _ = app.emit_agent("chat-stream-reset", ());
                 on_visible_delta(&final_text);
             }
-        } else if crate::agent_progress::limit_reached(step, steps) {
-            stop_reason = Some("I reached the tool-step limit before finishing this request.".to_string());
+        } else if crate::agent_progress::limit_reached_with(block_rounds, block_calls, configured_rounds) {
+            match crate::agent_progress::decide_auto_continue_with_repeat(
+                auto_continue_enabled,
+                auto_continues_used,
+                turn_started.elapsed().as_secs(),
+                None,
+                guard.repeated_failure_streak(),
+                    guard.repeat_fired_in_block(),
+            ) {
+                crate::agent_progress::AutoContinueDecision::Continue => {
+                    auto_continues_used += 1;
+                    block_rounds = 0;
+                    block_calls = 0;
+                    if let Some(ref rid) = active_run_id {
+                        let _ = crate::durable_runs::update_status(
+                            data_dir,
+                            rid,
+                            crate::durable_runs::RunStatus::Running,
+                            Some(format!(
+                                "Auto-continuing block {}/{}",
+                                auto_continues_used + 1,
+                                crate::agent_progress::MAX_AUTO_CONTINUES + 1
+                            )),
+                            Some(progress.journal()),
+                        );
+                    }
+                    crate::agent_progress::compact_for_auto_continue(
+                        &mut messages,
+                        turn_messages_start,
+                        &progress,
+                        auto_continues_used,
+                    );
+                    crate::log_ui_diag(&format!(
+                        "AGENT_AUTO_CONTINUE block={} total_steps={} elapsed_s={}",
+                        auto_continues_used,
+                        steps,
+                        turn_started.elapsed().as_secs()
+                    ));
+                    let _ = app.emit_agent(
+                        "agent-tool-step",
+                        AgentToolStepEvent {
+                            id: Uuid::new_v4().to_string(),
+                            tool: "auto_continue".to_string(),
+                            status: "done".to_string(),
+                            summary: format!(
+                                "Auto-continuing long task (block {}/{})",
+                                auto_continues_used + 1,
+                                crate::agent_progress::MAX_AUTO_CONTINUES + 1
+                            ),
+                        },
+                    );
+                }
+                crate::agent_progress::AutoContinueDecision::Pause(reason) => {
+                    stop_reason = Some(reason);
+                }
+            }
         }
         if let Some(reason) = stop_reason {
             match finish_with_progress(
@@ -1900,9 +2277,13 @@ where
             "content": outcome.text
         }));
 
+        let truncated_calls = calls.len().saturating_sub(MAX_CALLS_PER_STEP);
+        let calls: Vec<ToolCall> = calls.into_iter().take(MAX_CALLS_PER_STEP).collect();
+        let total_in_step = calls.len();
         let mut tool_results = Vec::new();
         let mut stop_reason: Option<String> = None;
-        for tc in calls {
+        let mut idx = 0usize;
+        while idx < calls.len() {
             if cancel.load(Ordering::SeqCst) {
                 return Ok(AgentTurnOutcome {
                     text: String::new(),
@@ -1912,19 +2293,197 @@ where
                     saved_progress: None,
                 });
             }
-            if max_calls.is_some_and(|limit| steps >= limit) {
-                stop_reason = Some("I reached the tool-step limit before finishing this request.".to_string());
-                break;
+            if max_calls.is_some_and(|limit| block_calls >= limit) {
+                match crate::agent_progress::decide_auto_continue_with_repeat(
+                    auto_continue_enabled,
+                    auto_continues_used,
+                    turn_started.elapsed().as_secs(),
+                    None,
+                    guard.repeated_failure_streak(),
+                    guard.repeat_fired_in_block(),
+                ) {
+                    crate::agent_progress::AutoContinueDecision::Continue => {
+                        auto_continues_used += 1;
+                        block_rounds = 0;
+                        block_calls = 0;
+                    }
+                    crate::agent_progress::AutoContinueDecision::Pause(reason) => {
+                        stop_reason = Some(reason);
+                        break;
+                    }
+                }
             }
-            if let Some(reason) = guard.blocked(&tc) {
-                stop_reason = Some(reason);
+            // Execute contiguous parallel read-only tool calls concurrently.
+            if is_parallel_read_only_tool(&calls[idx].name) {
+                let mut run_end = idx;
+                while run_end < calls.len() && is_parallel_read_only_tool(&calls[run_end].name) {
+                    if max_calls.is_some_and(|limit| block_calls + (run_end - idx) >= limit) {
+                        break;
+                    }
+                    run_end += 1;
+                }
+                if run_end > idx + 1 {
+                    let mut ready: Vec<(usize, ToolCall, String, String)> = Vec::new();
+                    for (offset, tc) in calls[idx..run_end].iter().enumerate() {
+                        let call_num = idx + offset + 1;
+                        if let Some(reason) = guard.blocked(tc) {
+                            stop_reason = Some(format!("Paused: {}", reason));
+                            break;
+                        }
+                        steps += 1;
+                        block_calls += 1;
+                        if active_run_id.is_none() {
+                            let prov = Some(llm.load_config().active_provider);
+                            if !crate::privacy::is_private_active() {
+                                if let Ok(run) = crate::durable_runs::start_run_for_session(
+                                    data_dir,
+                                    &run_goal,
+                                    prov,
+                                    session_id_owned.clone(),
+                                ) {
+                                    active_run_id = Some(run.run_id);
+                                }
+                            }
+                        }
+                        if tc.name == "web_search" {
+                            used_search = true;
+                        }
+                        let step_id = Uuid::new_v4().to_string();
+                        let (summary, _) = summarize_tool_call(tc);
+                        let _ = app.emit_agent(
+                            "agent-tool-step",
+                            AgentToolStepEvent {
+                                id: step_id.clone(),
+                                tool: tc.name.clone(),
+                                status: "running".to_string(),
+                                summary: summary.clone(),
+                            },
+                        );
+                        ready.push((call_num, tc.clone(), step_id, summary));
+                    }
+                    if !ready.is_empty() {
+                        let sctx = session_ctx.as_ref().map(|(s, p)| (s.as_str(), *p));
+                        let futs: Vec<_> = ready
+                            .iter()
+                            .map(|(_, tc, _, _)| async move {
+                                let stall_budget = tool_stall_budget(tc);
+                                match tokio::time::timeout(
+                                    stall_budget,
+                                    execute_tool_inner(tc, memory, data_dir, Some(llm), true, true, sctx),
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
+                                    Err(_) => {
+                                        crate::log_ui_diag(&format!(
+                                            "AGENT_STALL_RECOVERED tool={} after={}s",
+                                            tc.name,
+                                            stall_budget.as_secs()
+                                        ));
+                                        Err(format!(
+                                            "Tool {} made no progress and was cancelled after {}s. {}",
+                                            tc.name,
+                                            stall_budget.as_secs(),
+                                            crate::coding_tools::TIMEOUT_HINT
+                                        ))
+                                    }
+                                }
+                            })
+                            .collect();
+                        let outcomes = join_all_futures(futs).await;
+                        for ((call_num, tc, step_id, summary), result) in ready.into_iter().zip(outcomes) {
+                            recovery.tool_executed();
+                            let loop_stop = guard.record(&tc, &result);
+                            let repeat_action = guard.observe_repeat(&tc, &result);
+                            let tool_failed = crate::agent_progress::result_failed(&tc, &result);
+                            let label = format_call_label(&tc.name, call_num, total_in_step);
+                            match result {
+                                Ok(out) => {
+                                    let _ = app.emit_agent(
+                                        "agent-tool-step",
+                                        AgentToolStepEvent {
+                                            id: step_id,
+                                            tool: tc.name.clone(),
+                                            status: "done".to_string(),
+                                            summary: summary.clone(),
+                                        },
+                                    );
+                                    if let Some(ref rid) = active_run_id {
+                                        let _ = crate::durable_runs::record_step(data_dir, rid, &tc.name, &summary, if tool_failed { "error" } else { "done" }, None);
+                                    }
+                                    progress.record(&tc, if tool_failed { "error" } else { "done" }, &out);
+                                    let mut message = format!("[Tool result: {}]\n{}", label, out);
+                                    if guard.repeated(&tc) {
+                                        message.push_str("\n[Internal note] This identical call returned the same result before. Use the existing result and move on to the next unfinished step.");
+                                    }
+                                    tool_results.push(message);
+                                }
+                                Err(err) => {
+                                    let _ = app.emit_agent(
+                                        "agent-tool-step",
+                                        AgentToolStepEvent {
+                                            id: step_id,
+                                            tool: tc.name.clone(),
+                                            status: "error".to_string(),
+                                            summary: format!("{} — {}", summary, err),
+                                        },
+                                    );
+                                    if let Some(ref rid) = active_run_id {
+                                        let _ = crate::durable_runs::record_step(data_dir, rid, &tc.name, &format!("{} — {}", summary, err), "error", None);
+                                    }
+                                    progress.record(&tc, "error", &err);
+                                    let hint = if matches!(tc.name.as_str(), "read_file" | "list_dir" | "search_files") {
+                                        "\nThis tool only reads files on the computer running Barycenter. If the file is on a remote computer, use run_shell with the SSH destination provided by the user (approval required)."
+                                    } else {
+                                        ""
+                                    };
+                                    tool_results.push(format!("[Tool error: {}]\n{}{}", label, err, hint));
+                                }
+                            }
+                            match repeat_action {
+                                crate::agent_progress::RepeatAction::Nudge(note) => {
+                                    tool_results.push(format!("[Internal note] {}", note));
+                                }
+                                crate::agent_progress::RepeatAction::Pause(reason) => {
+                                    if stop_reason.is_none() {
+                                        stop_reason = Some(reason);
+                                    }
+                                }
+                                crate::agent_progress::RepeatAction::None => {}
+                            }
+                            if stop_reason.is_none() {
+                                if let Some(ls) = loop_stop {
+                                    stop_reason = Some(format!("Paused: {}", ls));
+                                }
+                            }
+                        }
+                    }
+                    idx = run_end;
+                    if stop_reason.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            let tc = &calls[idx];
+            let call_num = idx + 1;
+            let label = format_call_label(&tc.name, call_num, total_in_step);
+            if let Some(reason) = guard.blocked(tc) {
+                stop_reason = Some(format!("Paused: {}", reason));
                 break;
             }
             steps += 1;
+            block_calls += 1;
             if active_run_id.is_none() {
                 let prov = Some(llm.load_config().active_provider);
                 if !crate::privacy::is_private_active() {
-                    if let Ok(run) = crate::durable_runs::start_run(data_dir, &run_goal, prov) {
+                    if let Ok(run) = crate::durable_runs::start_run_for_session(
+                        data_dir,
+                        &run_goal,
+                        prov,
+                        session_id_owned.clone(),
+                    ) {
                         active_run_id = Some(run.run_id);
                     }
                 }
@@ -1932,66 +2491,75 @@ where
             if tc.name == "web_search" {
                 used_search = true;
             }
+
+            if tc.name == "batch" {
+                match execute_batch_tool(
+                    app,
+                    llm,
+                    memory,
+                    approvals,
+                    data_dir,
+                    active_run_id.as_deref(),
+                    tc,
+                    cancel,
+                    session_ctx.as_ref().map(|(s, p)| (s.as_str(), *p)),
+                    &mut guard,
+                    &mut progress,
+                    &mut recovery,
+                    &mut denied,
+                    &mut used_search,
+                )
+                .await
+                {
+                    BatchOutcome::Cancelled => {
+                        return Ok(AgentTurnOutcome {
+                            text: String::new(),
+                            cancelled: true,
+                            used_search,
+                            steps,
+                            saved_progress: None,
+                        });
+                    }
+                    BatchOutcome::Done { output, denied_in_batch, loop_stop } => {
+                        tool_results.push(format!("[Tool result: {}]\n{}", label, output));
+                        if let Some(ls) = loop_stop {
+                            stop_reason = Some(format!("Paused: {}", ls));
+                            break;
+                        }
+                        if denied_in_batch {
+                            if idx + 1 < calls.len() {
+                                tool_results.push(format!("[Internal note] Stopped remaining tool calls in this step because call #{} ({}) was denied.", call_num, tc.name));
+                            }
+                            break;
+                        }
+                    }
+                    BatchOutcome::Error(err) => {
+                        tool_results.push(format!("[Tool error: {}]\n{}", label, err));
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+
             let step_id = Uuid::new_v4().to_string();
-            let (mut summary, details) = summarize_tool_call(&tc);
+            let (mut summary, details) = summarize_tool_call(tc);
 
             if is_mutating_tool(&tc.name) {
-                if let Some(scope) = crate::tool_approvals::auto_approval(data_dir, &tc) {
-                    crate::log_ui_diag(&format!("TOOL_AUTO_APPROVED tool={}", tc.name));
-                    summary = format!("{} · Auto-approved ({})", summary, scope);
-                } else {
-                    let _ = app.emit_agent(
-                        "agent-tool-step",
-                        AgentToolStepEvent {
-                            id: step_id.clone(),
-                            tool: tc.name.clone(),
-                            status: "awaiting_approval".to_string(),
-                            summary: summary.clone(),
-                        },
-                    );
-                    let rx = approvals.register(step_id.clone());
-                    let rule = crate::tool_approvals::rule_for_call(&tc).filter(|_| {
-                        !(tc.name == "write_file"
-                            && tc.args.get("path").and_then(|v| v.as_str()).unwrap_or("")
-                                .to_ascii_lowercase().contains("tool_approvals"))
-                    });
-                    let always_label = rule.as_ref().map(|r| r.label());
-                    let always_description = rule.as_ref().map(|r| r.description());
-                    if let Some(rule) = rule {
-                        approvals.attach_rule(&step_id, data_dir, rule);
+                match request_tool_approval(app, approvals, data_dir, tc, &step_id, &mut summary, details, cancel).await {
+                    ApprovalOutcome::Approved => {}
+                    ApprovalOutcome::Cancelled => {
+                        return Ok(AgentTurnOutcome {
+                            text: String::new(),
+                            cancelled: true,
+                            used_search,
+                            steps,
+                            saved_progress: None,
+                        });
                     }
-                    if app
-                        .emit_agent(
-                            "agent-approval-request",
-                            AgentApprovalRequestEvent {
-                                id: step_id.clone(),
-                                tool: tc.name.clone(),
-                                summary: summary.clone(),
-                                details,
-                                always_label,
-                                always_description,
-                            },
-                        )
-                        .is_err()
-                    {
-                        approvals.resolve(&step_id, false);
-                    }
-                    let approved = match await_approval(approvals, &step_id, rx, cancel).await {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return Ok(AgentTurnOutcome {
-                                text: String::new(),
-                                cancelled: true,
-                                used_search,
-                                steps,
-                                saved_progress: None,
-                            });
-                        }
-                    };
-                    if !approved {
+                    ApprovalOutcome::Denied => {
                         denied = true;
-                        guard.denied(&tc);
-                        progress.record(&tc, "denied", "User denied permission.");
+                        guard.denied(tc);
+                        progress.record(tc, "denied", "User denied permission.");
                         let _ = app.emit_agent(
                             "agent-tool-step",
                             AgentToolStepEvent {
@@ -2003,9 +2571,15 @@ where
                         );
                         tool_results.push(format!(
                             "[Tool result: {}]\nUser denied permission to run this action.",
-                            tc.name
+                            label
                         ));
-                        continue;
+                        if idx + 1 < calls.len() {
+                            tool_results.push(format!(
+                                "[Internal note] Stopped remaining tool calls in this step because call #{} ({}) was denied.",
+                                call_num, tc.name
+                            ));
+                        }
+                        break;
                     }
                 }
             }
@@ -2020,10 +2594,40 @@ where
                 },
             );
 
-            let result = execute_tool_inner(&tc, memory, data_dir, Some(llm), true, true).await;
+            let stall_budget = tool_stall_budget(tc);
+            let result = match tokio::time::timeout(
+                stall_budget,
+                execute_tool_inner(
+                    tc,
+                    memory,
+                    data_dir,
+                    Some(llm),
+                    true,
+                    true,
+                    session_ctx.as_ref().map(|(s, p)| (s.as_str(), *p)),
+                ),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    crate::log_ui_diag(&format!(
+                        "AGENT_STALL_RECOVERED tool={} after={}s",
+                        tc.name,
+                        stall_budget.as_secs()
+                    ));
+                    Err(format!(
+                        "Tool {} made no progress and was cancelled after {}s. {}",
+                        tc.name,
+                        stall_budget.as_secs(),
+                        crate::coding_tools::TIMEOUT_HINT
+                    ))
+                }
+            };
             recovery.tool_executed();
-            let loop_stop = guard.record(&tc, &result);
-            let tool_failed = crate::agent_progress::result_failed(&tc, &result);
+            let loop_stop = guard.record(tc, &result);
+            let repeat_action = guard.observe_repeat(tc, &result);
+            let tool_failed = crate::agent_progress::result_failed(tc, &result);
             match result {
                 Ok(out) => {
                     let _ = app.emit_agent(
@@ -2038,9 +2642,9 @@ where
                     if let Some(ref rid) = active_run_id {
                         let _ = crate::durable_runs::record_step(data_dir, rid, &tc.name, &summary, if tool_failed { "error" } else { "done" }, None);
                     }
-                    progress.record(&tc, if tool_failed { "error" } else { "done" }, &out);
-                    let mut message = format!("[Tool result: {}]\n{}", tc.name, out);
-                    if guard.repeated(&tc) {
+                    progress.record(tc, if tool_failed { "error" } else { "done" }, &out);
+                    let mut message = format!("[Tool result: {}]\n{}", label, out);
+                    if guard.repeated(tc) {
                         message.push_str("\n[Internal note] This identical call returned the same result before. Use the existing result and move on to the next unfinished step.");
                     }
                     tool_results.push(message);
@@ -2058,19 +2662,36 @@ where
                     if let Some(ref rid) = active_run_id {
                         let _ = crate::durable_runs::record_step(data_dir, rid, &tc.name, &format!("{} — {}", summary, err), "error", None);
                     }
-                    progress.record(&tc, "error", &err);
+                    progress.record(tc, "error", &err);
                     let hint = if matches!(tc.name.as_str(), "read_file" | "list_dir" | "search_files") {
                         "\nThis tool only reads files on the computer running Barycenter. If the file is on a remote computer, use run_shell with the SSH destination provided by the user (approval required)."
                     } else {
                         ""
                     };
-                    tool_results.push(format!("[Tool error: {}]\n{}{}", tc.name, err, hint));
+                    tool_results.push(format!("[Tool error: {}]\n{}{}", label, err, hint));
                 }
             }
-            if loop_stop.is_some() {
-                stop_reason = loop_stop;
+            match repeat_action {
+                crate::agent_progress::RepeatAction::Nudge(note) => {
+                    tool_results.push(format!("[Internal note] {}", note));
+                }
+                crate::agent_progress::RepeatAction::Pause(reason) => {
+                    stop_reason = Some(reason);
+                    break;
+                }
+                crate::agent_progress::RepeatAction::None => {}
+            }
+            if let Some(ls) = loop_stop {
+                stop_reason = Some(format!("Paused: {}", ls));
                 break;
             }
+            idx += 1;
+        }
+        if truncated_calls > 0 && stop_reason.is_none() {
+            tool_results.push(format!(
+                "[Internal note] Only the first {} tool calls were executed in this step ({} extra call(s) skipped). Emit remaining calls in the next step.",
+                MAX_CALLS_PER_STEP, truncated_calls
+            ));
         }
 
         messages.push(serde_json::json!({
@@ -2085,13 +2706,284 @@ where
             ).await;
         }
         step += 1;
+        block_rounds += 1;
+    }
+}
+
+fn format_call_label(name: &str, call_num: usize, total: usize) -> String {
+    if total > 1 {
+        format!("#{} {}", call_num, name)
+    } else {
+        name.to_string()
+    }
+}
+
+enum ApprovalOutcome {
+    Approved,
+    Denied,
+    Cancelled,
+}
+
+fn multi_shell_auto_approval(data_dir: &Path, tc: &ToolCall) -> Option<String> {
+    if tc.name == "run_shell" {
+        if let Ok(cmds) = parse_run_shell_commands(&tc.args) {
+            if cmds.len() > 1 {
+                let mut last_scope = None;
+                for (cmd, cwd, _) in cmds {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("command".to_string(), serde_json::Value::String(cmd));
+                    if let Some(c) = cwd {
+                        obj.insert("cwd".to_string(), serde_json::Value::String(c));
+                    }
+                    let sub = ToolCall { name: "run_shell".to_string(), args: serde_json::Value::Object(obj) };
+                    let scope = crate::tool_approvals::auto_approval(data_dir, &sub)?;
+                    last_scope = Some(scope);
+                }
+                return last_scope;
+            }
+        }
+    }
+    crate::tool_approvals::auto_approval(data_dir, tc)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_tool_approval<A: AgentEvents>(
+    app: &A,
+    approvals: &ApprovalManager,
+    data_dir: &Path,
+    tc: &ToolCall,
+    step_id: &str,
+    summary: &mut String,
+    details: String,
+    cancel: &AtomicBool,
+) -> ApprovalOutcome {
+    if let Some(scope) = multi_shell_auto_approval(data_dir, tc) {
+        crate::log_ui_diag(&format!("TOOL_AUTO_APPROVED tool={}", tc.name));
+        *summary = format!("{} · Auto-approved ({})", summary, scope);
+        return ApprovalOutcome::Approved;
+    }
+    let _ = app.emit_agent(
+        "agent-tool-step",
+        AgentToolStepEvent {
+            id: step_id.to_string(),
+            tool: tc.name.clone(),
+            status: "awaiting_approval".to_string(),
+            summary: summary.clone(),
+        },
+    );
+    let rx = approvals.register(step_id.to_string());
+    let rule = crate::tool_approvals::rule_for_call(tc).filter(|_| {
+        !(tc.name == "write_file"
+            && tc.args.get("path").and_then(|v| v.as_str()).unwrap_or("")
+                .to_ascii_lowercase().contains("tool_approvals"))
+    });
+    let always_label = rule.as_ref().map(|r| r.label());
+    let always_description = rule.as_ref().map(|r| r.description());
+    if let Some(rule) = rule {
+        approvals.attach_rule(step_id, data_dir, rule);
+    }
+    if app
+        .emit_agent(
+            "agent-approval-request",
+            AgentApprovalRequestEvent {
+                id: step_id.to_string(),
+                tool: tc.name.clone(),
+                summary: summary.clone(),
+                details,
+                always_label,
+                always_description,
+            },
+        )
+        .is_err()
+    {
+        approvals.resolve(step_id, false);
+    }
+    match await_approval(approvals, step_id, rx, cancel).await {
+        Ok(true) => ApprovalOutcome::Approved,
+        Ok(false) => ApprovalOutcome::Denied,
+        Err(_) => ApprovalOutcome::Cancelled,
+    }
+}
+
+enum BatchOutcome {
+    Done { output: String, denied_in_batch: bool, loop_stop: Option<String> },
+    Error(String),
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_batch_tool<A: AgentEvents>(
+    app: &A,
+    llm: &LlmRouter,
+    memory: &MemoryStore,
+    approvals: &ApprovalManager,
+    data_dir: &Path,
+    active_run_id: Option<&str>,
+    batch_tc: &ToolCall,
+    cancel: &AtomicBool,
+    session_ctx: Option<(&str, crate::sessions::ChatPrivacy)>,
+    guard: &mut crate::agent_progress::LoopGuard,
+    progress: &mut crate::agent_progress::Progress,
+    recovery: &mut crate::agent_progress::RecoveryState,
+    denied: &mut bool,
+    used_search: &mut bool,
+) -> BatchOutcome {
+    let Some(raw_steps) = batch_tc.args.get("steps").and_then(|v| v.as_array()) else {
+        return BatchOutcome::Error(r#"batch requires a 'steps' array of {"name":..., "args":{...}} objects."#.to_string());
+    };
+    if raw_steps.is_empty() {
+        return BatchOutcome::Error("batch 'steps' array must not be empty.".to_string());
+    }
+    if raw_steps.len() > MAX_BATCH_STEPS {
+        return BatchOutcome::Error(format!("batch supports at most {} steps per call (got {}).", MAX_BATCH_STEPS, raw_steps.len()));
+    }
+    let stop_on_error = batch_tc.args.get("stop_on_error").and_then(|v| v.as_bool()).unwrap_or(true);
+    let mut sub_calls = Vec::with_capacity(raw_steps.len());
+    for (i, item) in raw_steps.iter().enumerate() {
+        let Some(sub) = json_tool_call(item) else {
+            return BatchOutcome::Error(format!("batch steps[{}] must be an object with non-empty 'name' and 'args'.", i));
+        };
+        if sub.name == "batch" {
+            return BatchOutcome::Error("Nested batch calls are not allowed.".to_string());
+        }
+        sub_calls.push(sub);
     }
 
-    finish_with_progress(
-        app, llm, data_dir, active_run_id.as_deref(), &messages, cancel,
-        &progress, "I reached the tool-step limit before finishing this request.",
-        used_search, steps, &mut on_visible_delta,
-    ).await
+    let total = sub_calls.len();
+    let mut lines: Vec<String> = Vec::with_capacity(total + 1);
+    let mut denied_in_batch = false;
+    let mut loop_stop: Option<String> = None;
+    let mut completed = 0usize;
+    for (i, sub) in sub_calls.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return BatchOutcome::Cancelled;
+        }
+        if let Some(reason) = guard.blocked(sub) {
+            loop_stop = Some(reason);
+            break;
+        }
+        if sub.name == "web_search" {
+            *used_search = true;
+        }
+        let sub_id = Uuid::new_v4().to_string();
+        let (mut sub_summary, sub_details) = summarize_tool_call(sub);
+        if is_mutating_tool(&sub.name) {
+            match request_tool_approval(app, approvals, data_dir, sub, &sub_id, &mut sub_summary, sub_details, cancel).await {
+                ApprovalOutcome::Approved => {}
+                ApprovalOutcome::Cancelled => return BatchOutcome::Cancelled,
+                ApprovalOutcome::Denied => {
+                    *denied = true;
+                    denied_in_batch = true;
+                    guard.denied(sub);
+                    progress.record(sub, "denied", "User denied permission.");
+                    let _ = app.emit_agent(
+                        "agent-tool-step",
+                        AgentToolStepEvent {
+                            id: sub_id,
+                            tool: sub.name.clone(),
+                            status: "denied".to_string(),
+                            summary: sub_summary,
+                        },
+                    );
+                    lines.push(format!("Step {}/{} [{}]: DENIED by user. Stopped remaining batch steps.", i + 1, total, sub.name));
+                    break;
+                }
+            }
+        }
+        let _ = app.emit_agent(
+            "agent-tool-step",
+            AgentToolStepEvent {
+                id: sub_id.clone(),
+                tool: sub.name.clone(),
+                status: "running".to_string(),
+                summary: sub_summary.clone(),
+            },
+        );
+        let stall_budget = tool_stall_budget(sub);
+        let res = match tokio::time::timeout(
+            stall_budget,
+            execute_tool_inner(sub, memory, data_dir, Some(llm), true, true, session_ctx),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(format!(
+                "Tool {} made no progress and was cancelled after {}s. {}",
+                sub.name,
+                stall_budget.as_secs(),
+                crate::coding_tools::TIMEOUT_HINT
+            )),
+        };
+        recovery.tool_executed();
+        let ls = guard.record(sub, &res);
+        let repeat_action = guard.observe_repeat(sub, &res);
+        let failed = crate::agent_progress::result_failed(sub, &res);
+        completed += 1;
+        match res {
+            Ok(out) => {
+                let _ = app.emit_agent(
+                    "agent-tool-step",
+                    AgentToolStepEvent {
+                        id: sub_id,
+                        tool: sub.name.clone(),
+                        status: if failed { "error" } else { "done" }.to_string(),
+                        summary: sub_summary.clone(),
+                    },
+                );
+                if let Some(rid) = active_run_id {
+                    let _ = crate::durable_runs::record_step(data_dir, rid, &sub.name, &sub_summary, if failed { "error" } else { "done" }, None);
+                }
+                progress.record(sub, if failed { "error" } else { "done" }, &out);
+                let preview = if out.chars().count() > BATCH_STEP_PREVIEW_CHARS {
+                    let out_id = store_batch_output(out.clone());
+                    let head: String = out.chars().take(BATCH_STEP_PREVIEW_CHARS).collect();
+                    format!("{}... [trimmed; call get_batch_output {{\"id\":\"{}\"}} for full text]", head, out_id)
+                } else {
+                    out
+                };
+                lines.push(format!("Step {}/{} [{} — {}]:\n{}", i + 1, total, sub.name, if failed { "error" } else { "ok" }, preview));
+            }
+            Err(err) => {
+                let _ = app.emit_agent(
+                    "agent-tool-step",
+                    AgentToolStepEvent {
+                        id: sub_id,
+                        tool: sub.name.clone(),
+                        status: "error".to_string(),
+                        summary: format!("{} — {}", sub_summary, err),
+                    },
+                );
+                if let Some(rid) = active_run_id {
+                    let _ = crate::durable_runs::record_step(data_dir, rid, &sub.name, &format!("{} — {}", sub_summary, err), "error", None);
+                }
+                progress.record(sub, "error", &err);
+                lines.push(format!("Step {}/{} [{} — error]: {}", i + 1, total, sub.name, err));
+            }
+        }
+        match repeat_action {
+            crate::agent_progress::RepeatAction::Nudge(note) => {
+                lines.push(format!("[Internal note] {}", note));
+            }
+            crate::agent_progress::RepeatAction::Pause(reason) => {
+                loop_stop = Some(reason);
+                break;
+            }
+            crate::agent_progress::RepeatAction::None => {}
+        }
+        if ls.is_some() {
+            loop_stop = ls;
+            break;
+        }
+        if failed && stop_on_error {
+            if i + 1 < total {
+                lines.push(format!("[Batch stopped after step {}/{} failed (stop_on_error=true)]", i + 1, total));
+            }
+            break;
+        }
+    }
+    let header = format!("Batch summary: {}/{} step(s) executed.", completed, total);
+    let output = format!("{}\n{}", header, lines.join("\n\n"));
+    BatchOutcome::Done { output, denied_in_batch, loop_stop }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2179,9 +3071,10 @@ where
             data_dir,
             rid,
             crate::durable_runs::RunStatus::Waiting,
-            Some("Continue from saved tool progress".to_string()),
+            Some(reason.to_string()),
             Some(progress.journal()),
         );
+        let _ = crate::durable_runs::set_pause_reason(data_dir, rid, reason);
     }
     on_visible_delta(&text);
     Ok(AgentTurnOutcome {
@@ -2243,7 +3136,7 @@ pub async fn run_subagent_task(
                 ));
                 continue;
             }
-            match execute_tool_inner(&tc, &dummy_memory, data_dir, Some(llm), profile.allow_desktop_control, false).await {
+            match execute_tool_inner(&tc, &dummy_memory, data_dir, Some(llm), profile.allow_desktop_control, false, None).await {
                 Ok(out) => {
                     if tc.name == "memory_remember" {
                         let content = tc.args.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -2315,7 +3208,7 @@ pub async fn run_background_agent(
                 ));
                 continue;
             }
-            match execute_tool_inner(&tc, memory, data_dir, Some(llm), false, false).await {
+            match execute_tool_inner(&tc, memory, data_dir, Some(llm), false, false, None).await {
                 Ok(out) => results.push(format!("[Tool result: {}]\n{}", tc.name, out)),
                 Err(err) => results.push(format!("[Tool error: {}]\n{}", tc.name, err)),
             }
@@ -2754,13 +3647,28 @@ mod tests {
     fn tool_step_limit_helpers_and_memory_tools_are_safe() {
         assert_eq!(MAX_AGENT_STEPS, 100);
         assert_eq!(effective_max_rounds(100), Some(100));
-        assert_eq!(effective_max_calls(100), Some(150));
+        assert_eq!(effective_max_calls(100), Some(800));
         assert_eq!(effective_max_rounds(50), Some(50));
-        assert_eq!(effective_max_calls(50), Some(100));
+        assert_eq!(effective_max_calls(50), Some(400));
         assert_eq!(effective_max_rounds(200), Some(200));
-        assert_eq!(effective_max_calls(200), Some(400));
+        assert_eq!(effective_max_calls(200), Some(1600));
         assert_eq!(effective_max_rounds(0), None);
         assert_eq!(effective_max_calls(0), None);
+        assert!(is_parallel_read_only_tool("read_file"));
+        assert!(is_parallel_read_only_tool("memory_recall"));
+        assert!(!is_parallel_read_only_tool("run_shell"));
+        assert!(!is_parallel_read_only_tool("batch"));
+        assert!(tool_system_prompt().contains("batch"));
+        assert!(tool_system_prompt().contains("commands"));
+        let cmds = parse_run_shell_commands(&serde_json::json!({
+            "commands": ["echo one", {"command": "echo two", "timeout_sec": 45}],
+            "timeout_sec": 90
+        })).unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].0, "echo one");
+        assert_eq!(cmds[0].2, 90);
+        assert_eq!(cmds[1].0, "echo two");
+        assert_eq!(cmds[1].2, 45);
 
         for tool in ["project_list", "project_get", "project_save", "session_search"] {
             assert!(!is_mutating_tool(tool), "{} should be auto-allowed", tool);
@@ -2813,8 +3721,24 @@ mod silent_tool_tests {
     }
 
     async fn run(responses: Vec<Response>, max_rounds: u32) -> Run {
+        run_with_opts(responses, max_rounds, None, None).await
+    }
+
+    async fn run_with_opts(
+        responses: Vec<Response>,
+        max_rounds: u32,
+        auto_continue: Option<bool>,
+        auto_deny_approvals: Option<bool>,
+    ) -> Run {
         let dir = std::env::temp_dir().join(format!("bary-silent-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        if let Some(ac) = auto_continue {
+            std::fs::write(
+                dir.join("ui_prefs.json"),
+                serde_json::json!({"auto_continue_long_tasks": ac}).to_string(),
+            )
+            .unwrap();
+        }
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2874,8 +3798,23 @@ mod silent_tool_tests {
         let mut llm = LlmRouter::new(dir.clone());
         llm.disable_proxy_for_test();
         let memory = MemoryStore::new(dir.clone());
-        let approvals = ApprovalManager::default();
+        let approvals = Arc::new(ApprovalManager::default());
         let events = TestEvents::default();
+        let _deny_watcher = if let Some(approve_val) = auto_deny_approvals {
+            let app_clone = approvals.clone();
+            let stop_clone = stop.clone();
+            Some(tokio::spawn(async move {
+                while !stop_clone.load(Ordering::SeqCst) {
+                    let ids: Vec<String> = app_clone.pending.lock().unwrap().keys().cloned().collect();
+                    for id in ids {
+                        app_clone.resolve(&id, approve_val);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }))
+        } else {
+            None
+        };
         let mut emitted = String::new();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
@@ -2887,6 +3826,7 @@ mod silent_tool_tests {
                 &dir,
                 vec![serde_json::json!({"role":"user","content":"Show my projects"})],
                 &cancel,
+                None,
                 |delta: &str| emitted.push_str(delta),
             ),
         ).await;
@@ -2949,31 +3889,116 @@ mod silent_tool_tests {
     #[tokio::test]
     async fn limit_and_loop_stops_emit_only_progress_report() {
         let report = "I checked the saved projects. The remaining work is to review them.";
-        let limited = run(
+        let limited = run_with_opts(
             vec![
                 tool("First hidden narration.", 1),
                 tool("Second hidden narration.", 2),
                 response(report),
             ],
             1,
+            Some(false),
+            None,
         ).await;
         let looped = run(
             vec![
                 tool("First hidden narration.", 1),
                 tool("Second hidden narration.", 1),
                 tool("Third hidden narration.", 1),
+                tool("Fourth hidden narration.", 1),
+                tool("Fifth hidden narration.", 1),
                 response(report),
             ],
             100,
         ).await;
-        assert!(limited.outcome.text.starts_with("I reached the tool-step limit"));
-        assert!(looped.outcome.text.starts_with("I stopped because the same tool call"));
+        assert!(limited.outcome.text.starts_with("Paused:"));
+        assert!(looped.outcome.text.starts_with("Paused:"));
         for r in [limited, looped] {
             assert!(r.outcome.text.contains(report));
             assert_eq!(r.emitted, r.outcome.text);
             assert!(!r.outcome.text.contains("hidden narration"));
             assert!(r.outcome.saved_progress.is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_join_all_runs_concurrently_and_preserves_order() {
+        let start = std::time::Instant::now();
+        let futs: Vec<_> = (1usize..=3)
+            .map(|n| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                n
+            })
+            .collect();
+        let out = join_all_futures(futs).await;
+        assert_eq!(out, vec![1, 2, 3]);
+        assert!(start.elapsed() < std::time::Duration::from_millis(210), "expected concurrent execution");
+    }
+
+    #[tokio::test]
+    async fn multi_call_step_executes_all_read_only_calls_and_labels_results() {
+        let multi = response(
+            r#"<tool_call>{"name":"project_list","args":{"a":1}}</tool_call><tool_call>{"name":"list_extensions","args":{}}</tool_call><tool_call>{"name":"list_durable_runs","args":{}}</tool_call>"#,
+        );
+        let r = run(vec![multi, response("All 3 read-only checks done.")], 100).await;
+        assert_eq!(r.outcome.text, "All 3 read-only checks done.");
+        assert_eq!(r.outcome.steps, 3);
+        assert_eq!(r.requests.len(), 2);
+        let msgs = r.requests[1]["messages"].as_array().unwrap();
+        let tool_msg = msgs.last().unwrap()["content"].as_str().unwrap();
+        assert!(tool_msg.contains("[Tool result: #1 project_list]"));
+        assert!(tool_msg.contains("[Tool result: #2 list_extensions]"));
+        assert!(tool_msg.contains("[Tool result: #3 list_durable_runs]"));
+    }
+
+    #[tokio::test]
+    async fn deny_stops_remaining_calls_in_batch() {
+        let two_mutating = response(
+            r#"<tool_call>{"name":"run_shell","args":{"command":"echo first"}}</tool_call><tool_call>{"name":"run_shell","args":{"command":"echo second"}}</tool_call>"#,
+        );
+        let r = run_with_opts(vec![two_mutating, response("Understood, skipped both.")], 100, None, Some(false)).await;
+        assert_eq!(r.outcome.text, "Understood, skipped both.");
+        // Only the first call was attempted; the second was never executed after deny.
+        assert_eq!(r.outcome.steps, 1);
+        let msgs = r.requests[1]["messages"].as_array().unwrap();
+        let tool_msg = msgs.last().unwrap()["content"].as_str().unwrap();
+        assert!(tool_msg.contains("User denied permission"));
+        assert!(tool_msg.contains("Stopped remaining tool calls in this step"));
+    }
+
+    #[tokio::test]
+    async fn batch_tool_runs_sequentially_and_trims_long_output_with_lookup() {
+        let batch_call = response(
+            r#"<tool_call>{"name":"batch","args":{"steps":[{"name":"project_list","args":{}},{"name":"list_extensions","args":{}}],"stop_on_error":true}}</tool_call>"#,
+        );
+        let r = run(vec![batch_call, response("Batch finished.")], 100).await;
+        assert_eq!(r.outcome.text, "Batch finished.");
+        assert_eq!(r.outcome.steps, 1);
+        let msgs = r.requests[1]["messages"].as_array().unwrap();
+        let tool_msg = msgs.last().unwrap()["content"].as_str().unwrap();
+        assert!(tool_msg.contains("Batch summary: 2/2 step(s) executed."));
+        assert!(tool_msg.contains("Step 1/2 [project_list"));
+        assert!(tool_msg.contains("Step 2/2 [list_extensions"));
+        // Full output lookup helper works
+        let id = store_batch_output("full-batch-payload-12345".to_string());
+        assert_eq!(lookup_batch_output(&id).as_deref(), Some("full-batch-payload-12345"));
+    }
+
+    #[tokio::test]
+    async fn auto_continue_runs_past_block_limit_when_making_progress() {
+        let r = run_with_opts(
+            vec![
+                tool("Step 1", 1),
+                tool("Step 2", 2),
+                tool("Step 3", 3),
+                response("Completed after auto-continue."),
+            ],
+            1,
+            Some(true),
+            None,
+        ).await;
+        assert_eq!(r.outcome.text, "Completed after auto-continue.");
+        assert_eq!(r.outcome.steps, 3);
+        assert!(r.outcome.saved_progress.is_none());
     }
 
     #[tokio::test]

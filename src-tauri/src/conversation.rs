@@ -14,6 +14,8 @@ pub struct ChatMessage {
     pub content: String,
     #[serde(default)]
     pub timestamp: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::AttachmentRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,19 +184,40 @@ impl ConversationStore {
     }
 
     pub fn push_with_id(&mut self, role: &str, content: String, id: Option<String>) {
+        self.push_with_attachments(id, role, content, Vec::new());
+    }
+
+    pub fn push_with_attachments(
+        &mut self,
+        id: Option<String>,
+        role: &str,
+        content: String,
+        attachments: Vec<crate::attachments::AttachmentRef>,
+    ) {
         let ts = chrono::Local::now().format("%H:%M").to_string();
         self.messages.push(ChatMessage {
             id,
             role: role.to_string(),
             content,
             timestamp: ts,
+            attachments,
         });
         if self.messages.len() > MAX_HISTORY_MESSAGES {
             let drain_count = self.messages.len() - MAX_HISTORY_MESSAGES;
             let drained: Vec<(String, String)> = self
                 .messages
                 .drain(0..drain_count)
-                .map(|m| (m.role, m.content))
+                .map(|m| {
+                    let mut c = m.content;
+                    if !m.attachments.is_empty() {
+                        let note = crate::attachments::compact_attachment_note(&m.attachments);
+                        if !note.is_empty() {
+                            if !c.is_empty() { c.push(' '); }
+                            c.push_str(&note);
+                        }
+                    }
+                    (m.role, c)
+                })
                 .collect();
             let updated = summarize_dropped_turns(self.session_summary.as_deref(), &drained);
             if !updated.trim().is_empty() {
@@ -243,6 +266,7 @@ impl ConversationStore {
                 role: e.role.clone(),
                 content: e.content.clone(),
                 timestamp: e.timestamp.clone(),
+                attachments: e.attachments.clone(),
             });
         }
         if self.messages.len() > MAX_HISTORY_MESSAGES {
@@ -282,14 +306,71 @@ impl ConversationStore {
         extra_system_blocks: &[String],
         context_window_tokens: Option<u64>,
     ) -> Vec<serde_json::Value> {
-        let budget = history_token_budget(context_window_tokens);
+        self.build_api_messages_inner(voice_mode, extra_system_blocks, context_window_tokens, None)
+    }
 
-        // Keep as many recent messages as fit inside the history token budget (always at least the newest 2).
+    pub fn build_api_messages_with_attachments(
+        &self,
+        voice_mode: bool,
+        extra_system_blocks: &[String],
+        context_window_tokens: Option<u64>,
+        data_dir: &std::path::Path,
+        session_id: &str,
+        privacy: crate::sessions::ChatPrivacy,
+    ) -> Vec<serde_json::Value> {
+        self.build_api_messages_inner(
+            voice_mode,
+            extra_system_blocks,
+            context_window_tokens,
+            Some((data_dir, session_id, privacy)),
+        )
+    }
+
+    fn build_api_messages_inner(
+        &self,
+        voice_mode: bool,
+        extra_system_blocks: &[String],
+        context_window_tokens: Option<u64>,
+        attachment_ctx: Option<(&std::path::Path, &str, crate::sessions::ChatPrivacy)>,
+    ) -> Vec<serde_json::Value> {
+        let budget = history_token_budget(context_window_tokens);
+        let turn_att_char_budget = ((budget * 4) / 2)
+            .min(crate::attachments::MAX_TURN_INJECT_CHARS as u64)
+            .max(2_048) as usize;
+
+        let expanded: Vec<String> = self
+            .messages
+            .iter()
+            .map(|m| {
+                if m.attachments.is_empty() {
+                    return m.content.clone();
+                }
+                let block = if let Some((dir, sid, priv_mode)) = attachment_ctx {
+                    crate::attachments::build_message_attachment_blocks(
+                        dir,
+                        sid,
+                        priv_mode,
+                        &m.attachments,
+                        turn_att_char_budget,
+                    )
+                } else {
+                    crate::attachments::compact_attachment_note(&m.attachments)
+                };
+                if block.is_empty() {
+                    m.content.clone()
+                } else if m.content.trim().is_empty() {
+                    block
+                } else {
+                    format!("{}\n\n{}", m.content, block)
+                }
+            })
+            .collect();
+
         let mut keep_start = self.messages.len();
         let mut used_tokens: u64 = 0;
         let min_keep = self.messages.len().min(2);
-        for (idx, m) in self.messages.iter().enumerate().rev() {
-            let cost = estimate_message_tokens(&m.content);
+        for (idx, text) in expanded.iter().enumerate().rev() {
+            let cost = estimate_message_tokens(text);
             let kept_so_far = self.messages.len() - keep_start;
             if kept_so_far >= min_keep && used_tokens + cost > budget {
                 break;
@@ -301,7 +382,17 @@ impl ConversationStore {
         let effective_summary = if keep_start > 0 {
             let overflow: Vec<(String, String)> = self.messages[..keep_start]
                 .iter()
-                .map(|m| (m.role.clone(), m.content.clone()))
+                .map(|m| {
+                    let mut c = m.content.clone();
+                    if !m.attachments.is_empty() {
+                        let note = crate::attachments::compact_attachment_note(&m.attachments);
+                        if !note.is_empty() {
+                            if !c.is_empty() { c.push(' '); }
+                            c.push_str(&note);
+                        }
+                    }
+                    (m.role.clone(), c)
+                })
                 .collect();
             let s = summarize_dropped_turns(self.session_summary.as_deref(), &overflow);
             if s.trim().is_empty() {
@@ -327,16 +418,15 @@ impl ConversationStore {
             sys.push_str(&summary);
         }
 
-        let kept = &self.messages[keep_start..];
-        let mut out = Vec::with_capacity(kept.len() + 1);
+        let mut out = Vec::with_capacity(self.messages.len() - keep_start + 1);
         out.push(serde_json::json!({
             "role": "system",
             "content": sys
         }));
-        for m in kept {
+        for (m, text) in self.messages[keep_start..].iter().zip(&expanded[keep_start..]) {
             out.push(serde_json::json!({
                 "role": m.role,
-                "content": m.content
+                "content": text
             }));
         }
         out

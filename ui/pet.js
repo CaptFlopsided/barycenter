@@ -878,6 +878,26 @@
   });
   document.getElementById("m-quit").addEventListener("click", () => invoke("quit_app"));
 
+  const mLaser = document.getElementById("m-laser-test");
+  if (mLaser) {
+    mLaser.addEventListener("click", () => {
+      menu.classList.remove("open");
+      invoke("test_laser_show").catch(() => {});
+    });
+  }
+  {
+    const evc = window.__TAURI__ && window.__TAURI__.event;
+    if (evc && typeof evc.listen === "function") {
+      evc.listen("pet-celebrate", (e) => {
+        const p = e.payload || {};
+        const secs = Number(p.secs) > 0 ? Number(p.secs) : 3.5;
+        if (!held) { startTrick(State.HOP); stateTimer = Math.max(1.0, secs); }
+        caption = String(p.caption || "TASK COMPLETE");
+        captionTimer = secs;
+      });
+    }
+  }
+
   const hash = location.hash || "";
   if (hash.includes("pose=")) {
     const p = hash.split("pose=")[1];

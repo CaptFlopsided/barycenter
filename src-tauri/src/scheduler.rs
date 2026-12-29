@@ -269,6 +269,9 @@ pub async fn execute_job(app: &AppHandle, job: ScheduledJob) -> Result<Scheduled
         .record_run(&job.id, status, &output, now)
         .unwrap_or(job);
     let _ = app.emit("job-completed", &updated);
+    if status == "ok" {
+        crate::laser_show::on_completion(app, crate::laser_show::Completion::JobSuccess, "scheduler");
+    }
     crate::log_ui_diag(&format!(
         "SCHEDULER_JOB_DONE id={} name={} status={}",
         updated.id, updated.name, status

@@ -4,7 +4,8 @@
   "description": "Default capabilities for Barycenter windows",
   "windows": [
     "main",
-    "pet"
+    "pet",
+    "laser-overlay"
   ],
   "permissions": [
     "core:default",

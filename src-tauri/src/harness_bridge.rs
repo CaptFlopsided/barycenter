@@ -77,6 +77,9 @@ pub struct HarnessNotifyEvent {
     pub level: String,
     pub duration_sec: u64,
     pub harness: String,
+    /// Optional event kind; "done" marks a finished task (laser show trigger).
+    #[serde(default)]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,7 +212,11 @@ impl BridgeBackend for TauriBridgeBackend {
     }
 
     fn notify(&self, event: HarnessNotifyEvent) {
+        let done = event.kind == "done" || event.kind == "complete" || event.kind == "completed";
         let _ = self.app.emit("harness-notify", &event);
+        if done {
+            crate::laser_show::on_completion(&self.app, crate::laser_show::Completion::HarnessDone, "harness");
+        }
     }
 
     fn set_status(&self, event: HarnessStatusEvent) {
@@ -1142,12 +1149,27 @@ pub async fn dispatch_tool(backend: &dyn BridgeBackend, name: &str, args: &Value
                 .chars()
                 .take(40)
                 .collect();
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .take(24)
+                .collect::<String>();
+            let kind = if kind.is_empty() && level == "success" && args.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+                "done".to_string()
+            } else {
+                kind
+            };
             backend.notify(HarnessNotifyEvent {
                 title,
                 message: message.chars().take(240).collect(),
                 level,
                 duration_sec,
                 harness,
+                kind,
             });
             tool_text_result(json!({ "ok": true }), false)
         }
@@ -1369,6 +1391,7 @@ async fn handle_harness_event(backend: &dyn BridgeBackend, payload: Value) -> Va
                 level: "info".to_string(),
                 duration_sec: 4,
                 harness,
+                kind: String::new(),
             });
         }
         "tool.start" | "tool_start" | "busy" => {
@@ -1400,6 +1423,8 @@ async fn handle_harness_event(backend: &dyn BridgeBackend, payload: Value) -> Va
             });
         }
         "idle" | "session.idle" | "agent_settled" => {
+            // A settled/idle harness means its task finished: completion notification.
+            crate::laser_show::on_completion_global(crate::laser_show::Completion::HarnessDone, "harness-idle");
             backend.set_status(HarnessStatusEvent {
                 status: "idle".to_string(),
                 label: if summary.is_empty() {
@@ -1416,6 +1441,7 @@ async fn handle_harness_event(backend: &dyn BridgeBackend, payload: Value) -> Va
                     level: "success".to_string(),
                     duration_sec: 5,
                     harness,
+                    kind: "done".to_string(),
                 });
             }
             if speak && !message.is_empty() {
@@ -1441,6 +1467,7 @@ async fn handle_harness_event(backend: &dyn BridgeBackend, payload: Value) -> Va
                 level: "error".to_string(),
                 duration_sec: 8,
                 harness,
+                kind: String::new(),
             });
             if speak {
                 let _ = backend.speak(msg).await;
@@ -1487,6 +1514,7 @@ async fn handle_harness_event(backend: &dyn BridgeBackend, payload: Value) -> Va
                 level: "warning".to_string(),
                 duration_sec: 8,
                 harness,
+                kind: String::new(),
             });
             if speak {
                 let _ = backend.speak(sum).await;
@@ -1848,7 +1876,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn write_denied_when_not_approved_and_hidden_chats_excluded() {
+        // Shares the process-wide hidden-chat lock state with the privacy/session tests.
+        let _g = crate::privacy::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("privacy");
         // Create a normal session and a hidden session
         let mut sessions = SessionStore::load_or_init(dir.clone());

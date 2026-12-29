@@ -2,6 +2,8 @@ use regex::RegexBuilder;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -256,6 +258,169 @@ fn scrub_env(cmd: &mut Command) {
     }
 }
 
+/// Default hard timeout for run_shell and other process-spawning tools.
+pub const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// Upper bound for a per-call timeout_sec.
+pub const SHELL_MAX_TIMEOUT_SECS: u64 = 900;
+/// How long to wait for pipe readers after the process exits before giving up on
+/// EOF (a background grandchild may still hold the pipe open).
+const PIPE_GRACE: Duration = Duration::from_millis(1500);
+
+/// Reads an optional per-call timeout ("timeout_sec" or "timeout_secs").
+pub fn shell_timeout_from_args(args: &serde_json::Value) -> u64 {
+    let raw = args
+        .get("timeout_sec")
+        .or_else(|| args.get("timeout_secs"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())));
+    raw.unwrap_or(SHELL_DEFAULT_TIMEOUT_SECS).clamp(1, SHELL_MAX_TIMEOUT_SECS)
+}
+
+pub const TIMEOUT_HINT: &str = "if you meant to start a background/long-running program, launch it detached: nohup <cmd> >/tmp/x.log 2>&1 & (over ssh also use ssh -f / -n, or ssh host 'nohup <cmd> >/dev/null 2>&1 &' so the remote process does not keep the connection open)";
+
+/// Windows Job Object that owns the whole process tree so a timeout can kill
+/// grandchildren (e.g. ssh.exe started by cmd.exe) as well as the direct child.
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    type Handle = *mut c_void;
+
+    
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(h: Handle) -> i32;
+    }
+
+    pub struct Job(Handle);
+
+    // The handle is only used from the thread that owns the child.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        /// Creates a job and assigns the child. Returns None if jobs are unavailable.
+        pub fn attach(child: &Child) -> Option<Job> {
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if h.is_null() {
+                    return None;
+                }
+                let job = Job(h);
+                if AssignProcessToJobObject(job.0, child.as_raw_handle() as Handle) == 0 {
+                    return None;
+                }
+                Some(job)
+            }
+        }
+
+        pub fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                // No KILL_ON_JOB_CLOSE: closing the handle leaves surviving processes alone.
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Kills the child and every descendant it started.
+fn kill_process_tree(child: &mut std::process::Child, #[cfg(windows)] job: Option<&job::Job>) {
+    #[cfg(windows)]
+    {
+        if let Some(j) = job {
+            j.terminate();
+        }
+        // Fallback / belt-and-braces: taskkill walks the tree by parent PID.
+        let mut tk = Command::new("taskkill");
+        tk.args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = tk.status();
+    }
+    #[cfg(unix)]
+    {
+        // The child is its own process group leader (see run_headless).
+        unsafe {
+            libc_kill_group(child.id() as i32);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+unsafe fn libc_kill_group(pid: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // Negative pid targets the process group. SIGKILL = 9.
+    kill(-pid, 9);
+    kill(pid, 9);
+}
+
+struct PipeCapture {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: Arc<AtomicBool>,
+}
+
+fn spawn_pipe_drain<R: std::io::Read + Send + 'static>(pipe: Option<R>, cap: usize) -> PipeCapture {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let b = buf.clone();
+    let d = done.clone();
+    std::thread::spawn(move || {
+        if let Some(mut r) = pipe {
+            let mut tmp = [0u8; 4096];
+            loop {
+                match r.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut g = b.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.len() < cap {
+                            let take = (cap - g.len()).min(n);
+                            g.extend_from_slice(&tmp[..take]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        d.store(true, Ordering::SeqCst);
+    });
+    PipeCapture { buf, done }
+}
+
+impl PipeCapture {
+    fn snapshot(&self) -> Vec<u8> {
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Waits (bounded) for both readers to reach EOF.
+fn wait_for_readers(a: &PipeCapture, b: &PipeCapture, grace: Duration) {
+    let start = Instant::now();
+    while !(a.done.load(Ordering::SeqCst) && b.done.load(Ordering::SeqCst)) {
+        if start.elapsed() >= grace {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn run_headless(program: &str, args: &[&str], cwd: Option<&str>, timeout_secs: u64) -> Result<CommandOutput, String> {
     let start = Instant::now();
     let mut cmd = Command::new(program);
@@ -274,41 +439,29 @@ fn run_headless(program: &str, args: &[&str], cwd: Option<&str>, timeout_secs: u
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {}", program, e))?;
 
-    fn spawn_pipe_drain<R: std::io::Read + Send + 'static>(pipe: Option<R>, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = pipe {
-                let mut tmp = [0u8; 4096];
-                while let Ok(n) = r.read(&mut tmp) {
-                    if n == 0 {
-                        break;
-                    }
-                    if buf.len() < cap {
-                        let take = (cap - buf.len()).min(n);
-                        buf.extend_from_slice(&tmp[..take]);
-                    }
-                }
-            }
-            buf
-        })
-    }
+    #[cfg(windows)]
+    let job = job::Job::attach(&child);
 
     let out_reader = spawn_pipe_drain(child.stdout.take(), 128 * 1024);
     let err_reader = spawn_pipe_drain(child.stderr.take(), 128 * 1024);
 
-    let limit = Duration::from_secs(timeout_secs.clamp(1, 300));
+    let limit = Duration::from_secs(timeout_secs.clamp(1, SHELL_MAX_TIMEOUT_SECS));
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if start.elapsed() >= limit {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child, #[cfg(windows)] job.as_ref());
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -317,12 +470,25 @@ fn run_headless(program: &str, args: &[&str], cwd: Option<&str>, timeout_secs: u
         }
     };
 
-    let raw_out = out_reader.join().unwrap_or_default();
-    let raw_err = err_reader.join().unwrap_or_default();
     let timed_out = status.is_none();
+    // Never block forever on the readers: a background grandchild can inherit the
+    // pipe and keep it open after the direct child exits.
+    wait_for_readers(&out_reader, &err_reader, if timed_out { Duration::from_millis(3000) } else { PIPE_GRACE });
+    let raw_out = out_reader.snapshot();
+    let raw_err = err_reader.snapshot();
     let max_chars = if timed_out { 16000 } else { 24000 };
     let stdout: String = String::from_utf8_lossy(&raw_out).chars().take(max_chars).collect();
-    let stderr: String = String::from_utf8_lossy(&raw_err).chars().take(max_chars).collect();
+    let mut stderr: String = String::from_utf8_lossy(&raw_err).chars().take(max_chars).collect();
+    if timed_out {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!(
+            "[timed out after {}s — the process tree was killed; {}]",
+            limit.as_secs(),
+            TIMEOUT_HINT
+        ));
+    }
     Ok(CommandOutput {
         ok: status.map(|s| s.success()).unwrap_or(false),
         exit_code: status.and_then(|s| s.code()),
@@ -347,12 +513,178 @@ pub fn code_git_log(repo_dir: &str, limit: Option<usize>) -> Result<CommandOutpu
     run_headless("git", &["log", &n, "--oneline", "--decorate"], Some(repo_dir), 15)
 }
 
+
+/// Byte index just after the `ssh` program token, if the command invokes ssh
+/// as the program (optionally after a separator), not as an argument.
+fn ssh_token_end(cmd: &str) -> Option<usize> {
+    let lower = cmd.to_ascii_lowercase();
+    let mut i = 0;
+    while let Some(pos) = lower[i..].find("ssh") {
+        let start = i + pos;
+        let end = start + 3;
+        i = end;
+        let before_ok = start == 0 || {
+            let c = cmd[..start].chars().last().unwrap();
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        };
+        if !before_ok {
+            continue;
+        }
+        let exe_end = if lower[end..].starts_with(".exe") { end + 4 } else { end };
+        let after_ok = exe_end >= lower.len()
+            || {
+                let c = lower[exe_end..].chars().next().unwrap();
+                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            };
+        if !after_ok {
+            continue;
+        }
+        let prefix = lower[..start].trim_end();
+        let prefix_ok = prefix.is_empty()
+            || prefix.ends_with('&')
+            || prefix.ends_with('|')
+            || prefix.ends_with('(')
+            || prefix.ends_with(';')
+            || prefix.ends_with("then")
+            || prefix.ends_with("/c")
+            || prefix.ends_with('\\')
+            || prefix.ends_with('/');
+        if prefix_ok {
+            return Some(exe_end);
+        }
+    }
+    None
+}
+
+const SSH_OPTS_WITH_ARG: &[char] = &[
+    'b', 'B', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'P', 'Q', 'R',
+    'S', 'W', 'w',
+];
+
+/// Adds `-n` to an ssh invocation (stdin from /dev/null) unless already present.
+fn add_ssh_dash_n(cmd: &str) -> String {
+    let Some(end) = ssh_token_end(cmd) else {
+        return cmd.to_string();
+    };
+    let rest = &cmd[end..];
+    let mut has_n = false;
+    for t in rest.split_whitespace() {
+        if t == "--" || !t.starts_with('-') {
+            break;
+        }
+        if t.starts_with("--") {
+            continue;
+        }
+        let flags: Vec<char> = t[1..].chars().collect();
+        // Stop scanning flags once an option that takes an argument appears with its value attached.
+        if flags.contains(&'n') {
+            has_n = true;
+        }
+        if let Some(first) = flags.first() {
+            if SSH_OPTS_WITH_ARG.contains(first) {
+                break;
+            }
+        }
+    }
+    if has_n {
+        return cmd.to_string();
+    }
+    format!("{} -n{}", &cmd[..end], rest)
+}
+
+/// Byte index just after the ssh destination (host) token.
+fn ssh_host_end(cmd: &str) -> Option<usize> {
+    let end = ssh_token_end(cmd)?;
+    let rest = &cmd[end..];
+    let mut idx = end;
+    let mut expect_arg = false;
+    for tok in rest.split_whitespace() {
+        let pos = cmd[idx..].find(tok)? + idx;
+        let tok_end = pos + tok.len();
+        idx = tok_end;
+        if expect_arg {
+            expect_arg = false;
+            continue;
+        }
+        if tok == "--" {
+            continue;
+        }
+        if tok.starts_with('-') && tok.len() > 1 {
+            let flag = tok.chars().nth(1).unwrap();
+            if SSH_OPTS_WITH_ARG.contains(&flag) && tok.len() == 2 {
+                expect_arg = true;
+            }
+            continue;
+        }
+        return Some(tok_end);
+    }
+    None
+}
+
+/// If an ssh command runs a remote program in the background (`... &`) without
+/// redirecting its output, the remote process inherits ssh's stdout/stderr and
+/// keeps the SSH session (and our pipe) open after the remote shell exits.
+/// Rewrite it to `nohup ... >/dev/null 2>&1 &` and add `ssh -n` so the call
+/// returns promptly.
+pub fn detach_background_ssh(command: &str) -> String {
+    let trimmed = command.trim_end();
+    if ssh_token_end(trimmed).is_none() {
+        return command.to_string();
+    }
+    let mut body = trimmed;
+    let mut closing = "";
+    if let Some(q) = body.chars().last() {
+        if q == '"' || q == '\'' {
+            closing = &body[body.len() - 1..];
+            body = body[..body.len() - 1].trim_end();
+        }
+    }
+    if !body.ends_with('&') || body.ends_with("&&") || body.ends_with(">&") {
+        return command.to_string();
+    }
+    let before_amp = body[..body.len() - 1].trim_end();
+    if before_amp.contains('>') || before_amp.contains("nohup ") {
+        return add_ssh_dash_n(trimmed);
+    }
+    let remote_start = ["bash -c", "sh -c", "bash -lc", "zsh -c"]
+        .iter()
+        .filter_map(|m| before_amp.rfind(m).map(|p| p + m.len()))
+        .max()
+        .or_else(|| ssh_host_end(before_amp));
+    let Some(start) = remote_start else {
+        return command.to_string();
+    };
+    let prefix = &before_amp[..start];
+    let remote = before_amp[start..].trim_start();
+    let (open_q, remote_cmd) = if remote.starts_with('"') || remote.starts_with('\'') {
+        (&remote[..1], remote[1..].trim_start())
+    } else {
+        ("", remote)
+    };
+    if remote_cmd.is_empty() {
+        return command.to_string();
+    }
+    let rebuilt = format!(
+        "{} {}nohup {} >/dev/null 2>&1 &{}",
+        prefix, open_q, remote_cmd, closing
+    );
+    // Keep one separating space between `-c` and the quote/command.
+    let rebuilt = if prefix.ends_with(|c: char| !c.is_whitespace()) && open_q.is_empty() {
+        rebuilt.replacen(&format!("{}nohup", prefix), &format!("{} nohup", prefix), 1)
+    } else {
+        rebuilt
+    };
+    add_ssh_dash_n(&rebuilt)
+}
+
 pub fn code_run_command(command: &str, cwd: Option<&str>, timeout_secs: Option<u64>) -> Result<CommandOutput, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("Command cannot be empty".to_string());
     }
-    let timeout = timeout_secs.unwrap_or(60);
+    let detached = detach_background_ssh(trimmed);
+    let trimmed = detached.as_str();
+    let timeout = timeout_secs.unwrap_or(SHELL_DEFAULT_TIMEOUT_SECS);
     #[cfg(windows)]
     {
         run_headless("cmd.exe", &["/C", trimmed], cwd, timeout)
@@ -598,8 +930,7 @@ pub mod ssh_write {
                 break;
             }
             if start.elapsed() >= timeout {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child, #[cfg(windows)] None);
                 return Err(format!(
                     "SSH write to {}:{} timed out after {} seconds; the remote file may be incomplete",
                     req.host,
@@ -830,5 +1161,87 @@ mod tests {
         let out = code_run_command(cmd, None, Some(10)).unwrap();
         assert!(out.ok && !out.timed_out);
         assert!(out.stdout.len() >= 20_000);
+    }
+}
+#[cfg(test)]
+mod tar61_tests {
+    use super::*;
+
+    #[test]
+    fn background_child_holding_stdout_returns_after_shell_exits() {
+        // The shell exits immediately but leaves a background child that inherited stdout.
+        #[cfg(windows)]
+        let cmd = "start /b ping -n 25 127.0.0.1";
+        #[cfg(not(windows))]
+        let cmd = "sleep 25 &";
+        let start = Instant::now();
+        let out = code_run_command(cmd, None, Some(20)).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "background child held the pipe for {:?}",
+            elapsed
+        );
+        assert!(!out.timed_out, "shell itself exited, so this is not a timeout");
+    }
+
+    #[test]
+    fn timeout_kills_whole_process_tree() {
+        let marker = std::env::temp_dir().join(format!("tar61-tree-{}.txt", uuid::Uuid::new_v4().simple()));
+        let marker_s = marker.to_string_lossy().to_string();
+        // Parent shell stays alive while a grandchild would write the marker after ~6s.
+        #[cfg(windows)]
+        let cmd = format!(
+            "start /b cmd /C \"ping -n 7 127.0.0.1 >nul & echo survived> \\\"{}\\\"\" & ping -n 30 127.0.0.1 >nul",
+            marker_s
+        );
+        #[cfg(not(windows))]
+        let cmd = format!("(sleep 6; echo survived > '{}') & sleep 30", marker_s);
+        let start = Instant::now();
+        let out = code_run_command(&cmd, None, Some(2)).unwrap();
+        assert!(out.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(12), "timeout took {:?}", start.elapsed());
+        assert!(out.stderr.contains("timed out after 2s"), "stderr: {}", out.stderr);
+        assert!(out.stderr.contains("nohup"), "timeout message should explain detached launch");
+        std::thread::sleep(Duration::from_secs(7));
+        let survived = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!survived, "grandchild kept running after the timeout killed the tree");
+    }
+
+    #[test]
+    fn timeout_argument_defaults_and_caps() {
+        use serde_json::json;
+        assert_eq!(shell_timeout_from_args(&json!({})), 120);
+        assert_eq!(shell_timeout_from_args(&json!({"timeout_sec": 5})), 5);
+        assert_eq!(shell_timeout_from_args(&json!({"timeout_secs": 30})), 30);
+        assert_eq!(shell_timeout_from_args(&json!({"timeout_sec": 5000})), 900);
+        assert_eq!(shell_timeout_from_args(&json!({"timeout_sec": "45"})), 45);
+    }
+
+    #[test]
+    fn background_ssh_commands_are_detached() {
+        let input = r#"ssh example-host bash -c "DISPLAY=:1 firefox-esr --no-remote --start-debugger-server 9222 &""#;
+        let out = detach_background_ssh(input);
+        assert_eq!(
+            out,
+            r#"ssh -n example-host bash -c "nohup DISPLAY=:1 firefox-esr --no-remote --start-debugger-server 9222 >/dev/null 2>&1 &""#
+        );
+
+        let out = detach_background_ssh("ssh user@example-host 'sleep 100 &'");
+        assert_eq!(out, "ssh -n user@example-host 'nohup sleep 100 >/dev/null 2>&1 &'");
+
+        let out = detach_background_ssh("ssh -p 2222 services firefox &");
+        assert_eq!(out, "ssh -n -p 2222 services nohup firefox >/dev/null 2>&1 &");
+
+        // Already redirected: only add -n.
+        let out = detach_background_ssh("ssh example-host 'nohup firefox >/tmp/ff.log 2>&1 &'");
+        assert_eq!(out, "ssh -n example-host 'nohup firefox >/tmp/ff.log 2>&1 &'");
+
+        // Not background, not ssh, or local &: unchanged.
+        assert_eq!(detach_background_ssh("ssh example-host ls -la"), "ssh example-host ls -la");
+        assert_eq!(detach_background_ssh("ssh example-host a && b"), "ssh example-host a && b");
+        assert_eq!(detach_background_ssh("ping -n 3 localhost &"), "ping -n 3 localhost &");
+        assert_eq!(detach_background_ssh("ssh -n example-host 'x &'") , "ssh -n example-host 'nohup x >/dev/null 2>&1 &'");
     }
 }

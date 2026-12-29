@@ -192,6 +192,7 @@ pub fn append_subagent_message(data_dir: &Path, id: &str, role: &str, content: &
         role: role.to_string(),
         content: truncate_chars(content, 4000),
         timestamp: chrono::Local::now().format("%H:%M").to_string(),
+        attachments: Vec::new(),
     });
     enforce_caps(&mut profile);
     write_profile(data_dir, &profile)?;

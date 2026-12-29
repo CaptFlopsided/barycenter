@@ -36,6 +36,8 @@ pub struct SessionEntry {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_progress: Option<crate::agent_progress::SavedProgress>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::AttachmentRef>,
 }
 
 fn default_branch_name() -> String {
@@ -473,7 +475,16 @@ impl SessionStore {
     }
 
     pub fn append_message(&mut self, role: &str, content: &str) -> Result<SessionEntry, String> {
-        self.append_message_with_progress(role, content, None)
+        self.append_message_full(role, content, None, Vec::new())
+    }
+
+    pub fn append_message_with_attachments(
+        &mut self,
+        role: &str,
+        content: &str,
+        attachments: Vec<crate::attachments::AttachmentRef>,
+    ) -> Result<SessionEntry, String> {
+        self.append_message_full(role, content, None, attachments)
     }
 
     /// Resolve a missing or stale leaf to the newest entry on the active branch.
@@ -515,6 +526,16 @@ impl SessionStore {
         content: &str,
         saved_progress: Option<crate::agent_progress::SavedProgress>,
     ) -> Result<SessionEntry, String> {
+        self.append_message_full(role, content, saved_progress, Vec::new())
+    }
+
+    pub fn append_message_full(
+        &mut self,
+        role: &str,
+        content: &str,
+        saved_progress: Option<crate::agent_progress::SavedProgress>,
+        attachments: Vec<crate::attachments::AttachmentRef>,
+    ) -> Result<SessionEntry, String> {
         self.repair_active_leaf();
         let parent_id = self.active_meta().active_leaf_id.clone();
         let branch = self.active_meta().active_branch.clone();
@@ -528,6 +549,7 @@ impl SessionStore {
             branch,
             label: None,
             saved_progress,
+            attachments,
         };
         self.entries.push(entry.clone());
         {
@@ -657,6 +679,7 @@ impl SessionStore {
             branch: unique.clone(),
             label: Some(unique.clone()),
             saved_progress: None,
+            attachments: Vec::new(),
         };
         self.entries.push(marker.clone());
         {
@@ -722,7 +745,17 @@ impl SessionStore {
         let dropped_pairs: Vec<(String, String)> = older
             .iter()
             .filter(|e| e.kind != EntryKind::Compaction)
-            .map(|e| (e.role.clone(), e.content.clone()))
+            .map(|e| {
+                let mut c = e.content.clone();
+                if !e.attachments.is_empty() {
+                    let note = crate::attachments::compact_attachment_note(&e.attachments);
+                    if !note.is_empty() {
+                        if !c.is_empty() { c.push(' '); }
+                        c.push_str(&note);
+                    }
+                }
+                (e.role.clone(), c)
+            })
             .collect();
         let header = format!(
             "[Compacted {} earlier turn(s) on branch '{}']",
@@ -750,6 +783,7 @@ impl SessionStore {
             branch: branch.clone(),
             label: Some(format!("Compacted {} turns", older.len())),
             saved_progress: None,
+            attachments: Vec::new(),
         };
         let checkpoint_id = checkpoint.id.clone();
 

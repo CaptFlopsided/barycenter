@@ -1465,6 +1465,7 @@ mod tests {
                 branch: "main".into(),
                 label: None,
                 saved_progress: None,
+                attachments: Vec::new(),
             },
             SessionEntry {
                 id: "e2".into(),
@@ -1476,6 +1477,7 @@ mod tests {
                 branch: "main".into(),
                 label: None,
                 saved_progress: None,
+                attachments: Vec::new(),
             },
         ];
 
@@ -1508,6 +1510,7 @@ mod tests {
             branch: "main".into(),
             label: None,
             saved_progress: None,
+            attachments: Vec::new(),
         };
         let e2 = SessionEntry {
             id: "m2".into(),
@@ -1519,6 +1522,7 @@ mod tests {
             branch: "main".into(),
             label: None,
             saved_progress: None,
+            attachments: Vec::new(),
         };
         std::fs::write(
             sessions_dir.join("sess_old.jsonl"),

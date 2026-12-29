@@ -191,12 +191,16 @@
           <div id="messages-list" class="messages-list"></div>
         </div>
 
+        <div id="chat-drop-overlay" class="chat-drop-overlay" aria-hidden="true">Drop files to attach</div>
         <div class="chat-footer">
+          <div id="pending-attachments" class="pending-attachments" style="display:none;" aria-label="Pending attachments"></div>
+          <input type="file" id="chat-file-input" multiple style="display:none;" />
           <form id="chat-form" class="composer">
             <button type="button" id="btn-mic" class="ghost-btn" title="Click or Ctrl+Space to Talk (auto-sends when you pause)">Talk</button>
             <div id="mic-meter-wrap" class="mic-meter-wrap" title="Live microphone level"><div id="mic-level-bar" class="mic-level-bar"></div></div>
             <select id="chat-mic-select" class="chat-mic-select" title="Select active microphone"><option value="-1">Default Mic</option></select>
-            <textarea id="chat-input" rows="1" placeholder="Message Barycenter... (Enter to send, Shift+Enter for a new line)" autocomplete="off" spellcheck="true"></textarea>
+            <button type="button" id="btn-attach" class="ghost-btn attach-btn" title="Attach files (max 10 files, 25 MB each)">&#128206;</button>
+            <textarea id="chat-input" rows="1" placeholder="Message Barycenter... (Enter to send, Shift+Enter for a new line, or drop/paste files)" autocomplete="off" spellcheck="true"></textarea>
             <button type="button" id="btn-speak-last" class="ghost-btn" title="Speak last reply">Speak</button>
             <button type="button" id="btn-stop-chat" class="ghost-btn stop-chat-btn" style="display:none;" title="Stop generating">Stop</button>
             <button type="submit" id="btn-send" class="primary-btn">Send</button>
@@ -383,6 +387,18 @@
               <input id="pet-scale-slider" type="range" min="50" max="200" step="5" value="100" />
               <div class="muted" style="font-size:11px;margin-top:4px;">Also works live on the floating companion via Right-Click → Size or Ctrl + Scroll.</div>
             </div>
+            <div class="field laser-show-field" style="margin-top:12px;">
+              <label for="laser-show-mode" style="margin:0;">Task-complete laser show</label>
+              <div style="display:flex;gap:8px;align-items:center;margin-top:4px;">
+                <select id="laser-show-mode">
+                  <option value="full">Full screen</option>
+                  <option value="pet">Pet only</option>
+                  <option value="off">Off</option>
+                </select>
+                <button type="button" id="btn-test-laser-show" class="ghost-btn session-btn">Test laser show</button>
+              </div>
+              <div class="muted" style="font-size:11px;margin-top:2px;">When Barycenter finishes a task while minimized, the companion celebrates with a "TASK COMPLETE" caption. Full screen adds laser beams across all monitors. Off disables both the lasers and the celebration.</div>
+            </div>
             <div class="field audio-guard-card" style="margin-top:14px;">
               <label style="margin-bottom:6px;">Audio &amp; Echo Guard</label>
               <label class="audio-guard-toggle">
@@ -406,16 +422,22 @@
               <h3>Tool Execution &amp; Auto-Approvals</h3>
               <button id="btn-clear-tool-approvals" type="button" class="ghost-btn session-btn" hidden>Clear All</button>
             </div>
-            <label class="field-label" style="margin-bottom:10px;">Tool-Step Limit (per turn)
+            <label class="field-label" style="margin-bottom:10px;">Tool-Step Limit (per block)
               <select id="tool-step-limit-select">
-                <option value="25">25 rounds (50 calls)</option>
-                <option value="50">50 rounds (100 calls)</option>
-                <option value="100" selected>100 rounds / 150 calls (Default)</option>
-                <option value="200">200 rounds (400 calls)</option>
+                <option value="25">25 rounds (200 calls)</option>
+                <option value="50">50 rounds (400 calls)</option>
+                <option value="100" selected>100 rounds / 800 calls (Default)</option>
+                <option value="200">200 rounds (1600 calls)</option>
+                <option value="500">500 rounds (4000 calls)</option>
                 <option value="0">Unlimited (Loop breaker + Stop only)</option>
               </select>
             </label>
-            <div class="muted tool-approvals-hint" style="margin-top:-4px;margin-bottom:10px;">Loop breaker and Stop button stay active at every limit, including Unlimited.</div>
+            <div class="muted tool-approvals-hint" style="margin-top:-4px;margin-bottom:10px;">Each step can run up to 8 tool calls (or a 20-step batch). Loop breaker and Stop button stay active at every limit, including Unlimited.</div>
+            <label class="audio-guard-toggle" style="margin-bottom:4px;">
+              <input id="tool-auto-continue-long-tasks" type="checkbox" checked />
+              <span><strong>Auto-continue long tasks</strong></span>
+            </label>
+            <div class="muted tool-approvals-hint" style="margin-bottom:10px;">When a task hits the step limit while still making progress, Barycenter automatically checkpoints, compacts context, and continues (up to 5 auto-continues or 2 hours). It pauses with a Resume card only if stuck or a hard cap is reached.</div>
             <label class="audio-guard-toggle">
               <input id="tool-auto-approve-all" type="checkbox" />
               <span><strong>Auto-Approve All Tools (skip approval prompts)</strong></span>

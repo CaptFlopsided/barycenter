@@ -23,7 +23,13 @@ It gives you a fast desktop assistant that can chat, talk hands-free over speake
 
 ### 3. Autonomous Tool Loop & Safe Desktop Control
 - **Multi-step tool loop:** Read-only tools run automatically so the assistant can gather context and answer in one go; mutating or sensitive actions pause for inline **Approve / Deny** confirmation.
-- **Tool-step limit presets:** The default is 100 tool rounds (150 tool calls) per turn. Choose 25, 50, 100, 200, or Unlimited in **Personality & Models**.
+- **File uploads:** Attach files to a chat (paperclip button or drag and drop) and the assistant reads them with `read_attachment`. Text, code, PDF, Word, Excel, and CSV files are supported, and attachments in hidden or off-the-record chats are kept out of saved history.
+- **Multiple tool calls per step:** The assistant can send up to 8 tool calls in one step. Independent read-only calls run at the same time; actions that change things run in order and still ask for approval, and a Deny stops the rest of that step.
+- **Batch tool:** `batch` runs up to 20 tool calls in sequence as a single step, and `run_shell` accepts `commands: [...]` to run several commands in one call. Long batch output is trimmed, with a `get_batch_output` id to read the full text.
+- **Auto-continue long tasks:** When a task reaches the step limit while still making progress, Barycenter saves its progress and keeps going, up to 5 auto-continues or 2 hours. It pauses with a Resume card only when it is stuck or reaches that cap, and the card says why. Turn this off with **Auto-continue long tasks** in **Tool Execution & Auto-Approvals** (on by default).
+- **Repeat-loop detection:** If the same successful call keeps returning the same result, the assistant is nudged to change approach, and if it keeps repeating it pauses with the reason shown. Auto-continue never pushes past a detected loop.
+- **Shell timeouts:** `run_shell` has a hard timeout (default 120 seconds, up to 900 with `timeout_sec`). On timeout the whole process tree is stopped and partial output is returned, so a background program left holding the shell can no longer hang a task.
+- **Tool-step limit presets:** The default is 100 tool rounds (800 tool calls) per turn. Choose 25, 50, 100, 200, or Unlimited in **Personality & Models**.
 - **Loop breaker:** Repeated identical failing or no-progress tool calls are detected and stopped, while normal edit-and-retest cycles are allowed to continue.
 - **Automatic recovery from invalid tool calls:** Malformed or cut-off tool calls are retried automatically instead of ending the turn.
 - **Silent tool narration:** Intermediate "let me check..." narration between tool steps is held back, so the chat and voice only show the final answer or a clean progress report. Tool step chips stay visible.
@@ -42,6 +48,7 @@ It gives you a fast desktop assistant that can chat, talk hands-free over speake
 ### 6. Durable Resumable Runs
 - Multi-step tool runs automatically checkpoint progress to disk after each step.
 - If the app restarts or crashes mid-run, Barycenter surfaces an inline recovery banner on next launch with one-click **Resume** or **Dismiss**, plus full history in **Agent Hub → Durable Runs**.
+- Runs that finish are closed automatically, and sending a new message clears older waiting runs in that chat, so stale Resume cards do not pile up.
 
 ### 7. Agent Hub: Memory, Skills & Scheduled Jobs
 - **Memory:** Durable local facts that persist across conversations.
@@ -53,6 +60,7 @@ It gives you a fast desktop assistant that can chat, talk hands-free over speake
 ### 8. Scalable 3D Desktop Companion
 - A floating, articulated 3D companion that walks along the bottom of your displays with multi-monitor floor grounding on Windows, Linux, and macOS.
 - Scale it live from **50% to 200%** using the Settings slider, **Right-Click → Size** presets, or `Ctrl+Scroll`, with optional **Stay on Monitor** pinning and quick **Speaker Mode** toggle from the right-click menu.
+- **Task-complete laser show:** When a chat turn, resumed run, scheduled job, or connected coding harness finishes successfully while the main window is minimized, the companion does a victory hop with a "TASK COMPLETE" caption and fires bouncing cyan and red laser beams with sparks across every monitor for about 3.5 seconds, plus a short "pew" unless muted. It never fires on errors, cancellations, or pauses, and plays at most once every 10 seconds. Choose **Full screen**, **Pet only**, or **Off** under **Task-complete laser show** in Settings; **Off** is completely silent. Try it with **Test laser show** in Settings or **Right-Click → Test laser show** on the companion. On Windows the overlay is a native click-through layered window; on Linux and macOS it is a transparent, click-through overlay window drawn on a canvas. If that overlay cannot be created, the companion celebration still plays.
 
 ### 9. Optional Local Integrations
 Stay completely quiet (**Not configured**) until you add them in **Personality & Models**:

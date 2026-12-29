@@ -606,6 +606,19 @@
     if (role === "assistant") body.innerHTML = renderMarkdown(m.content || "");
     else body.textContent = m.content || "";
     div.appendChild(meta);
+    if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+      const chips = document.createElement("div");
+      chips.className = "msg-attachments";
+      for (const att of m.attachments) {
+        const chip = document.createElement("span");
+        chip.className = "att-chip sent";
+        chip.title = (att.kind || "file") + (att.truncated ? " (truncated in prompt; full text readable via tool)" : "");
+        const icon = att.kind === "image" ? "\uD83D\uDDBC" : att.kind === "pdf" ? "\uD83D\uDCC4" : att.kind === "spreadsheet" ? "\uD83D\uDCCA" : "\uD83D\uDCCE";
+        chip.textContent = icon + " " + (att.name || "file") + " \u00B7 " + formatAttachmentBytes(att.size_bytes || 0);
+        chips.appendChild(chip);
+      }
+      div.appendChild(chips);
+    }
     div.appendChild(body);
     if (role !== "system") div.appendChild(messageActions(role, m.content || "", m.id));
     return div;
@@ -643,11 +656,96 @@
     scrollChatIfPinned();
   }
 
-  function appendUserBubble(text) {
+  function appendUserBubble(text, attachments) {
     $("hero-empty").style.display = "none";
-    $("messages-list").appendChild(buildMessageEl({ role: "user", content: text, timestamp: "" }));
+    $("messages-list").appendChild(buildMessageEl({ role: "user", content: text, timestamp: "", attachments: attachments || [] }));
     stickToBottom = true;
     scrollChatIfPinned();
+  }
+
+  const MAX_ATTACH_FILES = 10;
+  const MAX_ATTACH_BYTES = 25 * 1024 * 1024;
+  let pendingAttachments = [];
+
+  function formatAttachmentBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+    if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+    return n + " B";
+  }
+
+  function renderPendingAttachments() {
+    const bar = $("pending-attachments");
+    if (!bar) return;
+    bar.innerHTML = "";
+    if (!pendingAttachments.length) {
+      bar.style.display = "none";
+      return;
+    }
+    bar.style.display = "flex";
+    pendingAttachments.forEach((att, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "att-chip pending";
+      const label = document.createElement("span");
+      label.className = "att-chip-label";
+      label.textContent = "\uD83D\uDCCE " + att.name + " \u00B7 " + formatAttachmentBytes(att.size_bytes);
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "att-chip-remove";
+      rm.title = "Remove attachment";
+      rm.textContent = "\u2715";
+      rm.addEventListener("click", () => {
+        pendingAttachments.splice(idx, 1);
+        renderPendingAttachments();
+      });
+      chip.appendChild(label);
+      chip.appendChild(rm);
+      bar.appendChild(chip);
+    });
+  }
+
+  function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        const comma = res.indexOf(",");
+        resolve(comma >= 0 ? res.slice(comma + 1) : res);
+      };
+      reader.onerror = () => reject(new Error("Failed to read " + (file.name || "file")));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function addPendingFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    for (const file of files) {
+      if (pendingAttachments.length >= MAX_ATTACH_FILES) {
+        showToast("Max " + MAX_ATTACH_FILES + " files per message.");
+        break;
+      }
+      if (file.size > MAX_ATTACH_BYTES) {
+        showToast((file.name || "File") + " exceeds the 25 MB limit.");
+        continue;
+      }
+      try {
+        const data_b64 = await readFileAsBase64(file);
+        const fallbackName = file.name && file.name.trim()
+          ? file.name.trim()
+          : ("pasted-" + new Date().toISOString().replace(/[:.]/g, "-") + "." + ((file.type && file.type.split("/")[1]) || "bin"));
+        pendingAttachments.push({
+          name: fallbackName,
+          mime_type: file.type || "",
+          size_bytes: file.size || 0,
+          data_b64
+        });
+      } catch (err) {
+        showToast("Could not read file: " + err);
+      }
+    }
+    renderPendingAttachments();
   }
 
   let streamStepsEl = null;
@@ -927,16 +1025,20 @@
   }
 
   async function sendChatMessage(text, opts) {
-    const prompt = (text || "").trim();
-    if (!prompt || chatBusy) return;
+    const rawPrompt = (text || "").trim();
+    const attachmentsToSend = pendingAttachments.slice();
+    if ((!rawPrompt && attachmentsToSend.length === 0) || chatBusy) return;
+    const prompt = rawPrompt || "Please review the attached file(s).";
     const fromVoice = !!(opts && opts.voice);
     const shouldSpeak = fromVoice && voiceEnabled;
     const sttMs = opts && typeof opts.sttMs === "number" ? opts.sttMs : null;
     lastUserPrompt = prompt;
     const input = $("chat-input");
     input.value = "";
+    pendingAttachments = [];
+    renderPendingAttachments();
     autosizeComposer();
-    appendUserBubble(prompt);
+    appendUserBubble(prompt, attachmentsToSend.map(a => ({ name: a.name, size_bytes: a.size_bytes, kind: (a.mime_type || "").startsWith("image/") ? "image" : "file" })));
     streamText = "";
     streamBubble = null;
     ensureStreamBubble();
@@ -944,7 +1046,10 @@
     input.focus();
     bindStreamListeners();
     try {
-      const reply = await invoke("send_chat_stream", { prompt, speak: shouldSpeak, sttMs });
+      const payloadAtts = attachmentsToSend.length
+        ? attachmentsToSend.map(a => ({ name: a.name, mime_type: a.mime_type, data_b64: a.data_b64 }))
+        : null;
+      const reply = await invoke("send_chat_stream", { prompt, speak: shouldSpeak, sttMs, attachments: payloadAtts });
       if (!reply) throw new Error("Barycenter returned no response.");
       lastReplySpeech = reply.speech || reply.text || "";
       if (streamRaf) { cancelAnimationFrame(streamRaf); streamRaf = 0; }
@@ -977,6 +1082,69 @@
   $("chat-form").addEventListener("submit", (e) => {
     e.preventDefault();
     sendChatMessage($("chat-input").value, { voice: false });
+  });
+
+  if ($("btn-attach") && $("chat-file-input")) {
+    $("btn-attach").addEventListener("click", () => {
+      if (chatBusy) return;
+      $("chat-file-input").value = "";
+      $("chat-file-input").click();
+    });
+    $("chat-file-input").addEventListener("change", (e) => {
+      if (e.target && e.target.files && e.target.files.length) {
+        addPendingFiles(e.target.files);
+      }
+    });
+  }
+
+  const chatViewEl = $("view-chat");
+  if (chatViewEl) {
+    let dragDepth = 0;
+    chatViewEl.addEventListener("dragenter", (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+        e.preventDefault();
+        dragDepth += 1;
+        chatViewEl.classList.add("drag-over");
+      }
+    });
+    chatViewEl.addEventListener("dragover", (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }
+    });
+    chatViewEl.addEventListener("dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) chatViewEl.classList.remove("drag-over");
+    });
+    chatViewEl.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      chatViewEl.classList.remove("drag-over");
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        addPendingFiles(e.dataTransfer.files);
+      }
+    });
+  }
+
+  $("chat-input").addEventListener("paste", (e) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files = [];
+    if (dt.files && dt.files.length) {
+      for (const f of dt.files) files.push(f);
+    } else if (dt.items && dt.items.length) {
+      for (const it of dt.items) {
+        if (it.kind === "file") {
+          const f = it.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length) {
+      e.preventDefault();
+      addPendingFiles(files);
+    }
   });
 
   if ($("btn-stop-chat")) {
@@ -2710,10 +2878,14 @@
             const row = document.createElement("div");
             row.className = "durable-banner-row";
             const info = document.createElement("div");
+            const reasonHtml = r.pause_reason
+              ? '<div class="muted" style="font-size:11.5px;margin-top:2px;">' + escapeHtml(r.pause_reason) + "</div>"
+              : "";
             info.innerHTML =
               '<span class="status-pill ' + escapeHtml(r.status) + '">' + escapeHtml(r.status) + '</span> ' +
               '<strong>' + escapeHtml(r.goal) + '</strong> ' +
-              '<span class="muted">(' + (r.steps ? r.steps.length : 0) + ' step(s))</span>';
+              '<span class="muted">(' + (r.steps ? r.steps.length : 0) + ' step(s))</span>' +
+              reasonHtml;
             const acts = document.createElement("div");
             acts.className = "durable-banner-actions";
             const btnRes = document.createElement("button");
@@ -3335,4 +3507,61 @@
     refreshHistory();
   }
 
+})();
+
+
+// === Auto-continue long tasks ===
+(function () {
+  async function loadAutoContinuePref() {
+    const el = $("tool-auto-continue-long-tasks");
+    if (!el) return;
+    try {
+      const v = await invoke("get_ui_pref", { key: "auto_continue_long_tasks" });
+      el.checked = v === null || v === undefined ? true : !!v;
+    } catch (_) {
+      el.checked = true;
+    }
+  }
+  if ($("tool-auto-continue-long-tasks")) {
+    $("tool-auto-continue-long-tasks").addEventListener("change", async (e) => {
+      const enabled = !!e.target.checked;
+      try {
+        await invoke("set_ui_pref", { key: "auto_continue_long_tasks", value: enabled });
+        showToast(enabled ? "Auto-continue long tasks enabled" : "Auto-continue long tasks disabled");
+      } catch (err) {
+        showToast("Auto-continue setting error: " + err);
+      }
+    });
+    loadAutoContinuePref();
+  }
+})();
+
+// === Task-complete laser show ===
+(function () {
+  async function loadLaserShowMode() {
+    const sel = $("laser-show-mode");
+    if (!sel) return;
+    try {
+      const m = await invoke("get_laser_show_mode");
+      if (m === "off" || m === "pet" || m === "full") sel.value = m;
+    } catch (_) {}
+  }
+  if ($("laser-show-mode")) {
+    $("laser-show-mode").addEventListener("change", async () => {
+      try {
+        const m = await invoke("set_laser_show_mode", { mode: $("laser-show-mode").value });
+        const label = m === "off" ? "Off" : m === "pet" ? "Pet only" : "Full screen";
+        showToast("Task-complete laser show: " + label);
+      } catch (e) { showToast("Laser show setting error: " + e); }
+    });
+    loadLaserShowMode();
+  }
+  if ($("btn-test-laser-show")) {
+    $("btn-test-laser-show").addEventListener("click", async () => {
+      try {
+        await invoke("test_laser_show");
+        showToast("Laser show test started");
+      } catch (e) { showToast("Laser show test error: " + e); }
+    });
+  }
 })();
