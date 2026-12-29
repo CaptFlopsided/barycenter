@@ -17,7 +17,7 @@ jobs:
         include:
           - platform: windows-latest
             args: ""
-          - platform: macos-15
+          - platform: macos-26
             args: "--target universal-apple-darwin"
           - platform: ubuntu-22.04
             args: ""
@@ -38,7 +38,7 @@ jobs:
             patchelf
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-15' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.platform == 'macos-26' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
